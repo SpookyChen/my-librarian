@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { BookRecord } from '../types/book';
 import { base64ToUtf8, mergeLibraryStates, utf8ToBase64 } from './sync';
-import { buildPairingUrl, parsePairingHash } from './pairing';
+import { buildPairingUrl, parsePairingBundle, parsePairingHash } from './pairing';
 
 function makeBook(overrides: Partial<BookRecord> & { isbn: string }): BookRecord {
   return {
@@ -82,7 +82,7 @@ describe('sync utilities', () => {
     expect(merged.deleted['9789864779284']).toBeUndefined();
   });
 
-  it('round-trips device pairing URL hash cleanly', () => {
+  it('round-trips device pairing URL hash cleanly (including Worker config)', () => {
     const url = buildPairingUrl(
       {
         owner: 'SpookyChen',
@@ -93,16 +93,23 @@ describe('sync utilities', () => {
         autoSync: true,
       },
       'https://spookychen.github.io/my-librarian/',
+      {
+        url: 'https://librarian-proxy.spooky.workers.dev',
+        apiKey: 'wk_secret',
+      },
     );
     const hash = new URL(url).hash;
-    const parsed = parsePairingHash(hash);
-    expect(parsed).toEqual({
+    expect(parsePairingHash(hash)).toEqual({
       owner: 'SpookyChen',
       repo: 'librarian-data',
       branch: 'main',
       filePath: 'books.json',
       token: 'github_pat_test123',
       autoSync: true,
+    });
+    expect(parsePairingBundle(hash)?.worker).toEqual({
+      url: 'https://librarian-proxy.spooky.workers.dev',
+      apiKey: 'wk_secret',
     });
   });
 });

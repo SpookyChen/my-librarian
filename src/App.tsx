@@ -15,7 +15,7 @@ import {
   Upload,
   WifiOff,
 } from 'lucide-react';
-import type { BookRecord, GitHubSyncConfig, ReadingStatus } from './types/book';
+import type { BookRecord, GitHubSyncConfig, ReadingStatus, WorkerConfig } from './types/book';
 import {
   deleteBook,
   exportBooksJson,
@@ -25,10 +25,11 @@ import {
   putBook,
 } from './lib/db';
 import { normalizeIsbn } from './lib/isbn';
-import { lookupBookByIsbn } from './lib/lookup';
+import { lookupBookByIsbn, queryWorkerProxy } from './lib/lookup';
 import { playScanFeedback } from './lib/sound';
 import { loadSyncConfig, pollEnrichmentResults, saveSyncConfig, syncWithGitHub } from './lib/sync';
-import { parsePairingHash } from './lib/pairing';
+import { loadWorkerConfig, saveWorkerConfig } from './lib/workerConfig';
+import { parsePairingBundle, type PairingBundle } from './lib/pairing';
 import { retryPendingLookups } from './lib/offlineQueue';
 import { useHidScanner } from './hooks/useHidScanner';
 import { ScannerModal } from './components/ScannerModal';
@@ -60,13 +61,14 @@ export function App() {
     typeof navigator === 'undefined' ? true : navigator.onLine,
   );
 
-  // Sync state
+  // Sync & Worker state
   const [syncConfig, setSyncConfig] = useState<GitHubSyncConfig | null>(() => loadSyncConfig());
+  const [workerConfig, setWorkerConfig] = useState<WorkerConfig | null>(() => loadWorkerConfig());
   const [syncSettingsOpen, setSyncSettingsOpen] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [cloudEnriching, setCloudEnriching] = useState(false);
   const [retryingPending, setRetryingPending] = useState(false);
-  const [pendingPairConfig, setPendingPairConfig] = useState<GitHubSyncConfig | null>(null);
+  const [pendingPairBundle, setPendingPairBundle] = useState<PairingBundle | null>(null);
 
   // Scanner state
   const [scannerOpen, setScannerOpen] = useState(false);
@@ -171,13 +173,41 @@ export function App() {
 
   const handleCloudEnrichBook = useCallback(
     async (draft: BookRecord): Promise<BookRecord | null> => {
-      if (!syncConfig) {
-        showToast('warn', '請先設定 GitHub 雲端同步（librarian-data）才能自動查詢博客來／誠品');
-        setSyncSettingsOpen(true);
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        showToast('warn', '目前離線中，無法連線查詢博客來／誠品');
         return null;
       }
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-        showToast('warn', '目前離線中，無法連線至雲端查詢博客來／誠品');
+
+      // Fast path: if Cloudflare Worker is configured, query Eslite / Books.com.tw instantly (< 1s)
+      if (workerConfig) {
+        const hit = await queryWorkerProxy(draft.isbn, workerConfig);
+        if (hit?.title) {
+          const updated: BookRecord = {
+            ...draft,
+            title: hit.title,
+            authors: hit.authors?.length ? hit.authors : draft.authors,
+            publisher: hit.publisher || draft.publisher,
+            publishedDate: hit.publishedDate || draft.publishedDate,
+            coverUrl: hit.coverUrl || draft.coverUrl,
+            source: 'worker',
+            lookupStatus: hit.coverUrl || draft.coverDataUrl ? 'resolved' : 'pending',
+            updatedAt: new Date().toISOString(),
+          };
+          await putBook(updated);
+          await reloadBooks();
+          scheduleAutoSync(syncConfig);
+          return updated;
+        }
+      }
+
+      if (!syncConfig) {
+        showToast(
+          'warn',
+          workerConfig
+            ? 'Worker 查無此書，請點右側直接開博客來／誠品網頁'
+            : '請先設定 Cloudflare Worker 或 GitHub 雲端同步',
+        );
+        if (!workerConfig) setSyncSettingsOpen(true);
         return null;
       }
 
@@ -197,25 +227,73 @@ export function App() {
       }
       return latest;
     },
-    [reloadBooks, showToast, syncConfig],
+    [reloadBooks, scheduleAutoSync, showToast, syncConfig, workerConfig],
   );
 
   const handleCloudEnrichAllPending = useCallback(async () => {
+    const targets = books.filter(
+      (b) => b.lookupStatus === 'pending' || b.lookupStatus === 'needs_agent',
+    );
+    if (targets.length === 0) return;
+
+    // Fast path: query all pending / needs_agent books immediately via Cloudflare Worker
+    if (workerConfig) {
+      setCloudEnriching(true);
+      let resolvedCount = 0;
+      try {
+        for (const book of targets) {
+          const hit = await queryWorkerProxy(book.isbn, workerConfig);
+          if (!hit?.title) continue;
+          const updated: BookRecord = {
+            ...book,
+            title: hit.title,
+            authors: hit.authors?.length ? hit.authors : book.authors,
+            publisher: hit.publisher || book.publisher,
+            publishedDate: hit.publishedDate || book.publishedDate,
+            coverUrl: hit.coverUrl || book.coverUrl,
+            source: 'worker',
+            lookupStatus: hit.coverUrl || book.coverDataUrl ? 'resolved' : 'pending',
+            updatedAt: new Date().toISOString(),
+          };
+          await putBook(updated);
+          if (updated.lookupStatus === 'resolved') resolvedCount++;
+        }
+        await reloadBooks();
+        scheduleAutoSync(syncConfig);
+        if (resolvedCount > 0) {
+          showToast('success', `已透過 Worker 即時從誠品／博客來補齊 ${resolvedCount} 本書！`);
+        } else {
+          showToast('warn', 'Worker 未找到符合書目，可點開書本直接開博客來／誠品網頁');
+        }
+      } finally {
+        setCloudEnriching(false);
+      }
+      return;
+    }
+
     if (!syncConfig) {
-      showToast('warn', '請先設定 GitHub 雲端同步（librarian-data）');
+      showToast('warn', '請先設定 Cloudflare Worker 或 GitHub 雲端同步');
       setSyncSettingsOpen(true);
       return;
     }
-    const targetIsbns = books
+
+    const pendingIsbns = books
       .filter((b) => b.lookupStatus === 'pending')
       .map((b) => b.isbn);
-    if (targetIsbns.length === 0) return;
+    if (pendingIsbns.length === 0) {
+      showToast('info', '待補件項目皆為 needs_agent，建議設定 Cloudflare Worker 即時補查');
+      setSyncSettingsOpen(true);
+      return;
+    }
 
     setCloudEnriching(true);
-    showToast('info', `已送出 ${targetIsbns.length} 本至 GitHub Actions 查詢誠品／博客來（約 25–45 秒）…`);
+    showToast(
+      'info',
+      `已送出 ${pendingIsbns.length} 本至 GitHub Actions 查詢誠品／博客來（約 25–45 秒）…`,
+    );
     try {
       await syncWithGitHub(syncConfig);
-      const { resolvedIsbns, timedOut } = await pollEnrichmentResults(syncConfig, targetIsbns, {
+      const { resolvedIsbns, timedOut } = await pollEnrichmentResults(syncConfig, pendingIsbns, {
         intervalMs: 6000,
         maxAttempts: 12,
       });
@@ -232,7 +310,7 @@ export function App() {
     } finally {
       setCloudEnriching(false);
     }
-  }, [books, reloadBooks, showToast, syncConfig]);
+  }, [books, reloadBooks, scheduleAutoSync, showToast, syncConfig, workerConfig]);
 
   const runOfflineQueueRetry = useCallback(
     async (silent = false) => {
@@ -260,11 +338,11 @@ export function App() {
   useEffect(() => {
     void reloadBooks();
 
-    const paired = parsePairingHash(window.location.hash);
+    const paired = parsePairingBundle(window.location.hash);
     if (paired) {
-      // Immediately scrub PAT from URL hash / history
+      // Immediately scrub tokens from URL hash / history
       window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`);
-      setPendingPairConfig(paired);
+      setPendingPairBundle(paired);
     }
   }, [reloadBooks]);
 
@@ -418,7 +496,7 @@ export function App() {
 
   // Global USB / Bluetooth HID barcode scanner listener
   useHidScanner({
-    enabled: !formOpen && !syncSettingsOpen && !pendingPairConfig,
+    enabled: !formOpen && !syncSettingsOpen && !pendingPairBundle,
     onDetect: (isbn) => {
       void handleIsbnDetected(isbn, false);
     },
@@ -801,7 +879,7 @@ export function App() {
         open={formOpen}
         initialBook={editingBook}
         prefillIsbn={prefillIsbn}
-        hasCloudSync={Boolean(syncConfig)}
+        hasCloudSync={Boolean(syncConfig || workerConfig)}
         onClose={() => {
           setFormOpen(false);
           setEditingBook(null);
@@ -837,9 +915,11 @@ export function App() {
       <SyncSettingsModal
         open={syncSettingsOpen}
         config={syncConfig}
+        workerConfig={workerConfig}
         syncing={syncing}
         onClose={() => setSyncSettingsOpen(false)}
         onConfigChange={setSyncConfig}
+        onWorkerConfigChange={setWorkerConfig}
         onSyncNow={async (cfg) => {
           await runSync(cfg, false);
           setSyncSettingsOpen(false);
@@ -847,20 +927,33 @@ export function App() {
       />
 
       {/* QR Pairing Confirmation Modal */}
-      {pendingPairConfig && (
+      {pendingPairBundle && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm">
           <div className="w-full max-w-sm rounded-2xl border border-amber-400/40 bg-slate-900 p-5 shadow-2xl">
-            <h2 className="text-base font-semibold text-slate-100">確認配對同步裝置？</h2>
-            <p className="mt-2 text-xs leading-relaxed text-slate-300">
-              偵測到配對連結，將綁定至 GitHub Repo：
-              <span className="mt-1 block rounded-lg bg-slate-950 px-2.5 py-1.5 font-mono text-amber-300">
-                {pendingPairConfig.owner}/{pendingPairConfig.repo} ({pendingPairConfig.branch})
-              </span>
-            </p>
+            <h2 className="text-base font-semibold text-slate-100">確認配對同步與查詢設定？</h2>
+            <div className="mt-2 space-y-2 text-xs leading-relaxed text-slate-300">
+              {pendingPairBundle.sync && (
+                <div>
+                  GitHub 同步 Repo：
+                  <span className="mt-1 block rounded-lg bg-slate-950 px-2.5 py-1.5 font-mono text-amber-300">
+                    {pendingPairBundle.sync.owner}/{pendingPairBundle.sync.repo} (
+                    {pendingPairBundle.sync.branch})
+                  </span>
+                </div>
+              )}
+              {pendingPairBundle.worker && (
+                <div>
+                  Cloudflare Worker：
+                  <span className="mt-1 block truncate rounded-lg bg-slate-950 px-2.5 py-1.5 font-mono text-emerald-300">
+                    {pendingPairBundle.worker.url}
+                  </span>
+                </div>
+              )}
+            </div>
             <div className="mt-4 flex justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setPendingPairConfig(null)}
+                onClick={() => setPendingPairBundle(null)}
                 className="rounded-xl bg-slate-800 px-3.5 py-2 text-xs text-slate-300 hover:bg-slate-700"
               >
                 取消
@@ -868,15 +961,23 @@ export function App() {
               <button
                 type="button"
                 onClick={() => {
-                  const cfg = pendingPairConfig;
-                  setPendingPairConfig(null);
-                  saveSyncConfig(cfg);
-                  setSyncConfig(cfg);
-                  void runSync(cfg, false);
+                  const bundle = pendingPairBundle;
+                  setPendingPairBundle(null);
+                  if (bundle.worker) {
+                    saveWorkerConfig(bundle.worker);
+                    setWorkerConfig(bundle.worker);
+                  }
+                  if (bundle.sync) {
+                    saveSyncConfig(bundle.sync);
+                    setSyncConfig(bundle.sync);
+                    void runSync(bundle.sync, false);
+                  } else {
+                    showToast('success', '已配對 Cloudflare Worker 即時查詢');
+                  }
                 }}
                 className="rounded-xl bg-amber-400 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-300"
               >
-                確認並同步
+                確認套用
               </button>
             </div>
           </div>

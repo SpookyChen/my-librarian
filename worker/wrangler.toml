@@ -1,0 +1,8 @@
+name = "librarian-proxy"
+main = "src/index.ts"
+compatibility_date = "2025-04-01"
+
+[vars]
+ALLOWED_ORIGIN = "*"
+# Optional: protect your worker with a shared key via:
+#   npx wrangler secret put API_KEY

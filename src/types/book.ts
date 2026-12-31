@@ -2,7 +2,14 @@ export type LookupStatus = 'resolved' | 'pending' | 'needs_agent' | 'manual';
 
 export type ReadingStatus = 'unread' | 'reading' | 'done';
 
-export type BookSource = 'google' | 'openbd' | 'openlibrary' | 'actions' | 'agent' | 'manual';
+export type BookSource =
+  | 'google'
+  | 'openbd'
+  | 'openlibrary'
+  | 'worker'
+  | 'actions'
+  | 'agent'
+  | 'manual';
 
 export interface BookRecord {
   /** Normalized 13-digit ISBN (Primary Key) */
@@ -41,4 +48,9 @@ export interface GitHubSyncConfig {
   filePath: string;
   token: string;
   autoSync: boolean;
+}
+
+export interface WorkerConfig {
+  url: string;
+  apiKey?: string;
 }

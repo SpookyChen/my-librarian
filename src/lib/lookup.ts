@@ -1,4 +1,5 @@
-import type { BookSource, LookupStatus } from '../types/book';
+import type { BookSource, LookupStatus, WorkerConfig } from '../types/book';
+import { loadWorkerConfig, normalizeWorkerUrl } from './workerConfig';
 
 export interface LookupBookMetadata {
   isbn: string;
@@ -17,16 +18,16 @@ interface ProviderResult {
   publisher?: string;
   publishedDate?: string;
   coverUrl?: string;
-  source: 'google' | 'openbd' | 'openlibrary';
+  source: 'google' | 'openbd' | 'openlibrary' | 'worker';
 }
 
-const REQUEST_TIMEOUT_MS = 7000;
+const REQUEST_TIMEOUT_MS = 8000;
 
-async function fetchJson<T>(url: string): Promise<T | null> {
+async function fetchJson<T>(url: string, headers?: HeadersInit): Promise<T | null> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   try {
-    const res = await fetch(url, { signal: controller.signal });
+    const res = await fetch(url, { signal: controller.signal, headers });
     if (!res.ok) return null;
     return (await res.json()) as T;
   } catch {
@@ -34,6 +35,43 @@ async function fetchJson<T>(url: string): Promise<T | null> {
   } finally {
     clearTimeout(timer);
   }
+}
+
+interface WorkerLookupResponse {
+  found?: boolean;
+  title?: string;
+  authors?: string[];
+  publisher?: string;
+  publishedDate?: string;
+  coverUrl?: string;
+}
+
+export async function queryWorkerProxy(
+  isbn: string,
+  overrideConfig?: WorkerConfig | null,
+): Promise<ProviderResult | null> {
+  const config = overrideConfig === undefined ? loadWorkerConfig() : overrideConfig;
+  if (!config?.url) return null;
+
+  const baseUrl = normalizeWorkerUrl(config.url);
+  const headers: HeadersInit | undefined = config.apiKey
+    ? { 'X-Api-Key': config.apiKey }
+    : undefined;
+
+  const data = await fetchJson<WorkerLookupResponse>(
+    `${baseUrl}/lookup?isbn=${encodeURIComponent(isbn)}`,
+    headers,
+  );
+  if (!data?.found || !data.title) return null;
+
+  return {
+    title: data.title,
+    authors: Array.isArray(data.authors) ? data.authors : [],
+    publisher: data.publisher,
+    publishedDate: data.publishedDate,
+    coverUrl: data.coverUrl,
+    source: 'worker',
+  };
 }
 
 function upgradeGoogleCoverUrl(raw?: string): string | undefined {
@@ -168,10 +206,16 @@ export async function lookupBookByIsbn(isbn: string): Promise<LookupBookMetadata
     };
   }
 
+  const workerConfig = typeof localStorage !== 'undefined' ? loadWorkerConfig() : null;
   const isJapanese = isbn.startsWith('9784');
-  const providers = isJapanese
+  const directProviders = isJapanese
     ? [queryOpenBd, queryGoogleBooks, queryOpenLibrary]
     : [queryGoogleBooks, queryOpenLibrary, queryOpenBd];
+
+  // If user configured Cloudflare Worker, prioritize it first (covers Eslite, Books.com.tw, Kingstone, OpenBD, Google)
+  const providers = workerConfig
+    ? [(code: string) => queryWorkerProxy(code, workerConfig), ...directProviders]
+    : directProviders;
 
   let merged: ProviderResult | null = null;
 
