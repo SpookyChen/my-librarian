@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDownWideNarrow,
+  ArrowUpNarrowWide,
   Barcode,
   BookMarked,
   Cloud,
@@ -7,6 +9,8 @@ import {
   CloudOff,
   Download,
   Keyboard,
+  LayoutGrid,
+  List,
   Loader2,
   Plus,
   RefreshCw,
@@ -31,6 +35,13 @@ import { loadSyncConfig, pollEnrichmentResults, saveSyncConfig, syncWithGitHub }
 import { loadWorkerConfig, saveWorkerConfig } from './lib/workerConfig';
 import { parsePairingBundle, type PairingBundle } from './lib/pairing';
 import { retryPendingLookups } from './lib/offlineQueue';
+import {
+  DEFAULT_DIRECTION_BY_FIELD,
+  DEFAULT_SORT_CONFIG,
+  sortBooks,
+  type SortConfig,
+  type SortField,
+} from './lib/sort';
 import { useHidScanner } from './hooks/useHidScanner';
 import { ScannerModal } from './components/ScannerModal';
 import { BookCard } from './components/BookCard';
@@ -38,6 +49,37 @@ import { BookFormModal } from './components/BookFormModal';
 import { SyncSettingsModal } from './components/SyncSettingsModal';
 
 type FilterMode = 'all' | ReadingStatus | 'pending';
+type ViewMode = 'grid' | 'list';
+
+const VIEW_MODE_STORAGE_KEY = 'librarian.viewMode.v1';
+const SORT_STORAGE_KEY = 'librarian.sort.v1';
+
+function loadViewMode(): ViewMode {
+  try {
+    return localStorage.getItem(VIEW_MODE_STORAGE_KEY) === 'list' ? 'list' : 'grid';
+  } catch {
+    return 'grid';
+  }
+}
+
+function loadSortConfig(): SortConfig {
+  try {
+    const raw = localStorage.getItem(SORT_STORAGE_KEY);
+    if (!raw) return DEFAULT_SORT_CONFIG;
+    const parsed = JSON.parse(raw) as Partial<SortConfig>;
+    if (
+      (parsed.field === 'scannedAt' ||
+        parsed.field === 'title' ||
+        parsed.field === 'publishedDate') &&
+      (parsed.direction === 'asc' || parsed.direction === 'desc')
+    ) {
+      return { field: parsed.field, direction: parsed.direction };
+    }
+    return DEFAULT_SORT_CONFIG;
+  } catch {
+    return DEFAULT_SORT_CONFIG;
+  }
+}
 
 interface ToastState {
   id: number;
@@ -81,10 +123,12 @@ export function App() {
   const [formOpen, setFormOpen] = useState(false);
   const [prefillIsbn, setPrefillIsbn] = useState<string | undefined>(undefined);
 
-  // Filter / search state
+  // Filter / search / sort / view state
   const [quickIsbn, setQuickIsbn] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
   const [filter, setFilter] = useState<FilterMode>('all');
+  const [viewMode, setViewMode] = useState<ViewMode>(() => loadViewMode());
+  const [sortConfig, setSortConfig] = useState<SortConfig>(() => loadSortConfig());
   const [toast, setToast] = useState<ToastState | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -571,7 +615,7 @@ export function App() {
 
   const filteredBooks = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return books.filter((b) => {
+    const matched = books.filter((b) => {
       if (filter === 'pending') {
         if (b.lookupStatus !== 'pending' && b.lookupStatus !== 'needs_agent') return false;
       } else if (filter !== 'all' && b.status !== filter) {
@@ -587,7 +631,43 @@ export function App() {
         b.tags.some((t) => t.toLowerCase().includes(q))
       );
     });
-  }, [books, filter, searchQuery]);
+    return sortBooks(matched, sortConfig);
+  }, [books, filter, searchQuery, sortConfig]);
+
+  const handleChangeViewMode = (mode: ViewMode) => {
+    setViewMode(mode);
+    try {
+      localStorage.setItem(VIEW_MODE_STORAGE_KEY, mode);
+    } catch {
+      // Ignore storage quota errors
+    }
+  };
+
+  const handleChangeSortField = (field: SortField) => {
+    const next: SortConfig = {
+      field,
+      direction: DEFAULT_DIRECTION_BY_FIELD[field],
+    };
+    setSortConfig(next);
+    try {
+      localStorage.setItem(SORT_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore storage quota errors
+    }
+  };
+
+  const handleToggleSortDirection = () => {
+    const next: SortConfig = {
+      ...sortConfig,
+      direction: sortConfig.direction === 'asc' ? 'desc' : 'asc',
+    };
+    setSortConfig(next);
+    try {
+      localStorage.setItem(SORT_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore storage quota errors
+    }
+  };
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100">
@@ -782,6 +862,73 @@ export function App() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {/* Sort Controls */}
+            <div className="inline-flex items-center overflow-hidden rounded-xl border border-slate-800 bg-slate-900">
+              <select
+                aria-label="排序依據"
+                value={sortConfig.field}
+                onChange={(e) => handleChangeSortField(e.target.value as SortField)}
+                className="bg-transparent py-1.5 pl-2.5 pr-1 text-xs text-slate-200 focus:outline-none"
+              >
+                <option value="scannedAt" className="bg-slate-900">
+                  建檔日期
+                </option>
+                <option value="title" className="bg-slate-900">
+                  書名
+                </option>
+                <option value="publishedDate" className="bg-slate-900">
+                  出版日期
+                </option>
+              </select>
+              <button
+                type="button"
+                onClick={handleToggleSortDirection}
+                title={sortConfig.direction === 'asc' ? '升冪（點擊切降冪）' : '降冪（點擊切升冪）'}
+                aria-label="切換排序方向"
+                className="border-l border-slate-800 px-2 py-1.5 text-slate-300 hover:bg-slate-800 hover:text-amber-300"
+              >
+                {sortConfig.direction === 'asc' ? (
+                  <ArrowUpNarrowWide className="h-3.5 w-3.5" />
+                ) : (
+                  <ArrowDownWideNarrow className="h-3.5 w-3.5" />
+                )}
+              </button>
+            </div>
+
+            {/* View Mode Toggle: Grid vs Title-only List */}
+            <div
+              role="group"
+              aria-label="顯示模式"
+              className="inline-flex items-center overflow-hidden rounded-xl border border-slate-800 bg-slate-900 p-0.5"
+            >
+              <button
+                type="button"
+                onClick={() => handleChangeViewMode('grid')}
+                title="封面卡片顯示"
+                aria-label="封面卡片顯示"
+                className={`rounded-lg p-1.5 transition ${
+                  viewMode === 'grid'
+                    ? 'bg-amber-400 text-slate-950'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <LayoutGrid className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => handleChangeViewMode('list')}
+                title="列表顯示（只顯示書名）"
+                aria-label="列表顯示"
+                className={`rounded-lg p-1.5 transition ${
+                  viewMode === 'list'
+                    ? 'bg-amber-400 text-slate-950'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <List className="h-3.5 w-3.5" />
+              </button>
+            </div>
+
             {pendingCount > 0 && isOnline && (
               <>
                 <button
@@ -855,6 +1002,23 @@ export function App() {
               </div>
             )}
           </div>
+        ) : viewMode === 'list' ? (
+          <ul className="divide-y divide-slate-800/80 overflow-hidden rounded-2xl border border-slate-800/90 bg-slate-900/60">
+            {filteredBooks.map((book) => (
+              <li key={book.isbn}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingBook(book);
+                    setFormOpen(true);
+                  }}
+                  className="w-full px-4 py-3 text-left text-sm font-medium text-slate-100 transition hover:bg-slate-800/70 hover:text-amber-200"
+                >
+                  {book.title}
+                </button>
+              </li>
+            ))}
+          </ul>
         ) : (
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
             {filteredBooks.map((book) => (
