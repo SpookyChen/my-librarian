@@ -282,14 +282,16 @@ export function BookFormModal({
 
             <div className="flex flex-1 flex-col justify-between gap-2">
               <div>
-                <label className="block text-xs font-medium text-slate-400">ISBN-13</label>
+                <label className="block text-xs font-medium text-slate-400">
+                  ISBN-13 / 471 書碼
+                </label>
                 <div className="mt-1 flex gap-2">
                   <input
                     type="text"
                     value={isbn}
                     disabled={isEditing}
                     onChange={(e) => setIsbn(e.target.value)}
-                    placeholder="978..."
+                    placeholder="978... / 471..."
                     className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-base text-slate-100 disabled:opacity-60 focus:border-amber-400 focus:outline-none sm:text-sm"
                   />
                   {onRefetch && (

@@ -48,7 +48,7 @@ export function ScannerModal({
     e.preventDefault();
     const isbn = normalizeIsbn(manualInput);
     if (!isbn) {
-      setInputError('請輸入有效的 10 碼或 13 碼 ISBN（978 / 979 開頭）');
+      setInputError('請輸入有效的 ISBN（978 / 979）或台灣特裝版 471 條碼');
       return;
     }
     setInputError(null);
@@ -66,7 +66,7 @@ export function ScannerModal({
     try {
       const isbn = await detectIsbnFromImageFile(file);
       if (!isbn) {
-        setInputError('照片中未辨識到 978 / 979 ISBN 條碼，請對焦清晰後再拍一次。');
+        setInputError('照片中未辨識到 978 / 979 / 471 書籍條碼，請對焦清晰後再拍一次。');
         return;
       }
       onDetect(isbn);
@@ -123,7 +123,7 @@ export function ScannerModal({
               <div className="absolute inset-x-4 top-1/2 h-0.5 -translate-y-1/2 bg-amber-400/90 shadow-[0_0_12px_rgba(251,191,36,0.9)]" />
             </div>
             <p className="mt-3 max-w-xs rounded-xl bg-slate-950/80 px-3 py-1.5 text-center text-[11px] leading-relaxed text-slate-200">
-              手機距離條碼約 15–20 公分對焦最清晰（請對準 978 / 979 條碼）
+              手機距離條碼約 15–20 公分對焦最清晰（支援 978 / 979 與 471 條碼）
             </p>
           </div>
         )}

@@ -10,5 +10,5 @@ export function getEsliteSearchUrl(isbn: string): string {
 }
 
 export function isTaiwanOrHkIsbn(isbn: string): boolean {
-  return /^978(?:957|986|626|962)/.test(isbn);
+  return /^(?:978(?:957|986|626|962)|471)/.test(isbn);
 }

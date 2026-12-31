@@ -12,6 +12,15 @@ export function computeIsbn13CheckDigit(first12: string): string {
 }
 
 /**
+ * Validate a 13-digit Taiwanese commercial book EAN-13 (471 prefix, used by TW publishers
+ * for special/exclusive editions & slipcases, with valid EAN-13 checksum).
+ */
+export function isValidTaiwanBookEan13(digits: string): boolean {
+  if (!/^471\d{10}$/.test(digits)) return false;
+  return computeIsbn13CheckDigit(digits.slice(0, 12)) === digits[12];
+}
+
+/**
  * Validate a 13-digit ISBN-13 (must start with 978 or 979 and pass EAN-13 checksum).
  * Rejects Japanese 192... price barcodes and non-book EAN-13 codes.
  */
@@ -46,19 +55,20 @@ export function isbn10ToIsbn13(isbn10: string): string | null {
 
 /**
  * Normalize raw input (camera barcode, HID scanner output, or manual text with hyphens/spaces)
- * into a validated 13-digit ISBN string. Returns null if invalid or non-book barcode.
+ * into a validated 13-digit ISBN-13 or Taiwanese 471 special-edition EAN-13 string.
+ * Returns null if invalid or non-book barcode (e.g., Japanese 192 price code).
  */
 export function normalizeIsbn(raw: string): string | null {
   const cleaned = raw.replace(/[^0-9xX]/g, '').toUpperCase();
 
   // Handle EAN-13 + EAN-5 add-on barcodes (18 digits) by taking first 13 digits
-  if (cleaned.length === 18 && /^97[89]\d{15}$/.test(cleaned)) {
+  if (cleaned.length === 18 && /^(?:97[89]|471)\d{15}$/.test(cleaned)) {
     const candidate = cleaned.slice(0, 13);
-    return isValidIsbn13(candidate) ? candidate : null;
+    return isValidIsbn13(candidate) || isValidTaiwanBookEan13(candidate) ? candidate : null;
   }
 
   if (cleaned.length === 13) {
-    return isValidIsbn13(cleaned) ? cleaned : null;
+    return isValidIsbn13(cleaned) || isValidTaiwanBookEan13(cleaned) ? cleaned : null;
   }
 
   if (cleaned.length === 10) {
@@ -69,9 +79,12 @@ export function normalizeIsbn(raw: string): string | null {
 }
 
 /**
- * Format 13-digit ISBN for readable UI display (e.g., 978-986-434-123-4 -> 978-986434123-4).
+ * Format 13-digit ISBN / 471 EAN for readable UI display.
  */
 export function formatIsbn(isbn13: string): string {
   if (isbn13.length !== 13) return isbn13;
+  if (isbn13.startsWith('471')) {
+    return `${isbn13.slice(0, 3)}-${isbn13.slice(3, 12)}-${isbn13.slice(12)}`;
+  }
   return `${isbn13.slice(0, 3)}-${isbn13.slice(3, 6)}-${isbn13.slice(6, 12)}-${isbn13.slice(12)}`;
 }

@@ -3,6 +3,7 @@ import {
   computeIsbn13CheckDigit,
   isValidIsbn10,
   isValidIsbn13,
+  isValidTaiwanBookEan13,
   isbn10ToIsbn13,
   normalizeIsbn,
 } from './isbn';
@@ -28,10 +29,15 @@ describe('isbn utilities', () => {
     expect(isbn10ToIsbn13('080442957x')).toBe('9780804429573');
   });
 
-  it('normalizes messy user input and EAN-13+5 add-on codes', () => {
+  it('normalizes messy user input, Taiwan 471 special-edition EANs, and EAN-13+5 add-on codes', () => {
     expect(normalizeIsbn('ISBN 978-0-13-235088-4')).toBe('9780132350884');
     expect(normalizeIsbn('0-8044-2957-x')).toBe('9780804429573');
     expect(normalizeIsbn('978013235088454999')).toBe('9780132350884');
+    expect(isValidTaiwanBookEan13('4717702121457')).toBe(true); // 巴別塔學院博客來獨家版
+    expect(isValidTaiwanBookEan13('4717702121458')).toBe(false); // bad checksum
+    expect(normalizeIsbn('4717702121457')).toBe('4717702121457');
+    expect(normalizeIsbn('471-7702-12145-7')).toBe('4717702121457');
+    expect(normalizeIsbn('4717702121458')).toBeNull();
     expect(normalizeIsbn('1920055032004')).toBeNull();
     expect(normalizeIsbn('12345')).toBeNull();
   });

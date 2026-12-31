@@ -222,12 +222,16 @@ export async function lookupBookByIsbn(isbn: string): Promise<LookupBookMetadata
   }
 
   const workerConfig = typeof localStorage !== 'undefined' ? loadWorkerConfig() : null;
+  const isTaiwanEan = isbn.startsWith('471');
   const isJapanese = isbn.startsWith('9784');
-  const directProviders = isJapanese
-    ? [queryOpenBd, queryGoogleBooks, queryOpenLibrary]
-    : [queryGoogleBooks, queryOpenLibrary, queryOpenBd];
+  // 471 commercial EANs are Taiwan bookstore SKUs not indexed by Google Books / OpenBD / Open Library
+  const directProviders = isTaiwanEan
+    ? []
+    : isJapanese
+      ? [queryOpenBd, queryGoogleBooks, queryOpenLibrary]
+      : [queryGoogleBooks, queryOpenLibrary, queryOpenBd];
 
-  // If user configured Cloudflare Worker, prioritize it first (covers Eslite, Books.com.tw, Kingstone, OpenBD, Google)
+  // If user configured Cloudflare Worker, prioritize it first (covers Eslite, Books.com.tw, Kingstone, TAAZE)
   const providers = workerConfig
     ? [(code: string) => queryWorkerProxy(code, workerConfig), ...directProviders]
     : directProviders;

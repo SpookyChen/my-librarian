@@ -327,18 +327,21 @@ async function pickFirstWorkingCover(
 }
 
 async function handleLookup(isbn: string, workerOrigin: string, env: Env): Promise<Response> {
-  if (!/^97[89]\d{10}$/.test(isbn)) {
-    return jsonResponse({ error: 'Invalid ISBN-13' }, env, 400);
+  if (!/^(?:97[89]|471)\d{10}$/.test(isbn)) {
+    return jsonResponse({ error: 'Invalid ISBN-13 or Taiwan 471 EAN-13' }, env, 400);
   }
 
-  const isTwHk = /^978(?:957|986|626|962)/.test(isbn);
+  const isTwEan = isbn.startsWith('471');
+  const isTwHk = isTwEan || /^978(?:957|986|626|962)/.test(isbn);
   const isJp = isbn.startsWith('9784');
 
-  const providers = isTwHk
-    ? [queryEslite, queryBooksCom, queryKingstone, queryTaaze, queryGoogleBooks, queryOpenLibrary]
-    : isJp
-      ? [queryOpenBd, queryGoogleBooks, queryEslite, queryBooksCom, queryTaaze, queryOpenLibrary]
-      : [queryGoogleBooks, queryOpenLibrary, queryEslite, queryBooksCom, queryTaaze];
+  const providers = isTwEan
+    ? [queryEslite, queryBooksCom, queryKingstone, queryTaaze]
+    : isTwHk
+      ? [queryEslite, queryBooksCom, queryKingstone, queryTaaze, queryGoogleBooks, queryOpenLibrary]
+      : isJp
+        ? [queryOpenBd, queryGoogleBooks, queryEslite, queryBooksCom, queryTaaze, queryOpenLibrary]
+        : [queryGoogleBooks, queryOpenLibrary, queryEslite, queryBooksCom, queryTaaze];
 
   let merged: ProviderPartial | null = null;
   let verifiedRawCover: string | undefined;
@@ -381,7 +384,7 @@ async function handleLookup(isbn: string, workerOrigin: string, env: Env): Promi
     });
   }
 
-  if (!verifiedRawCover) {
+  if (!verifiedRawCover && !isTwEan) {
     verifiedRawCover = await pickFirstWorkingCover(
       [`https://covers.openlibrary.org/b/isbn/${isbn}-L.jpg?default=false`],
       triedCovers,

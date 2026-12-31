@@ -150,5 +150,12 @@ describe('worker parsers & security', () => {
     const body = (await auth.json()) as { ok: boolean; protected: boolean };
     expect(body.ok).toBe(true);
     expect(body.protected).toBe(true);
+
+    // Rejects non-book Japanese 192 price code with 400
+    const badCode = await worker.fetch(
+      new Request('https://worker.example.dev/lookup?isbn=1920055032004'),
+      {},
+    );
+    expect(badCode.status).toBe(400);
   });
 });
