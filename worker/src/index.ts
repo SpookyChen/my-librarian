@@ -5,6 +5,7 @@ import {
   parseBooksComSearchHtml,
   parseEsliteResponse,
   parseKingstoneSearchHtml,
+  parseTaazeSearchHtml,
   type WorkerBookMetadata,
 } from './parsers';
 
@@ -113,6 +114,16 @@ async function queryKingstone(isbn: string): Promise<ProviderPartial | null> {
   if (!res?.ok) return null;
   const html = await res.text();
   return parseKingstoneSearchHtml(html);
+}
+
+async function queryTaaze(isbn: string): Promise<ProviderPartial | null> {
+  const res = await fetchWithTimeout(
+    `https://www.taaze.tw/rwd_searchResult.html?keyType%5B%5D=0&keyword%5B%5D=${encodeURIComponent(isbn)}`,
+    { headers: BROWSER_HEADERS },
+  );
+  if (!res?.ok) return null;
+  const html = await res.text();
+  return parseTaazeSearchHtml(html);
 }
 
 async function queryOpenBd(isbn: string): Promise<ProviderPartial | null> {
@@ -244,12 +255,15 @@ function refererForUrl(targetUrl: string): string | undefined {
   if (host.includes('kingstone.com.tw')) {
     return 'https://www.kingstone.com.tw/';
   }
+  if (host.includes('taaze.tw')) {
+    return 'https://www.taaze.tw/';
+  }
   return undefined;
 }
 
 /**
  * Pick the first cover URL that actually returns HTTP 200 image/* from the edge.
- * Avoids returning broken 403 s.eslite.com vendor URLs when a working Kingstone / Books.com.tw cover exists.
+ * Avoids returning broken 403 s.eslite.com vendor URLs when a working Kingstone / Books.com.tw / TAAZE cover exists.
  */
 async function pickWorkingCoverUrl(candidates: string[]): Promise<string | undefined> {
   const unique = [...new Set(candidates.filter((u) => isAllowedCoverUrl(u)))];
@@ -257,11 +271,12 @@ async function pickWorkingCoverUrl(candidates: string[]): Promise<string | undef
   const rank = (u: string): number => {
     if (u.includes('book.com.tw')) return 0;
     if (u.includes('kingstone.com.tw')) return 1;
-    if (u.includes('cover.openbd.jp')) return 2;
-    if (u.includes('books.google.com')) return 3;
-    if (u.includes('openlibrary.org')) return 4;
-    if (u.includes('s.eslite.com')) return 5;
-    return 6;
+    if (u.includes('taaze.tw')) return 2;
+    if (u.includes('cover.openbd.jp')) return 3;
+    if (u.includes('books.google.com')) return 4;
+    if (u.includes('openlibrary.org')) return 5;
+    if (u.includes('s.eslite.com')) return 6;
+    return 7;
   };
   unique.sort((a, b) => rank(a) - rank(b));
 
@@ -294,10 +309,10 @@ async function handleLookup(isbn: string, workerOrigin: string, env: Env): Promi
   const isJp = isbn.startsWith('9784');
 
   const providers = isTwHk
-    ? [queryEslite, queryBooksCom, queryKingstone, queryGoogleBooks, queryOpenLibrary]
+    ? [queryEslite, queryBooksCom, queryKingstone, queryTaaze, queryGoogleBooks, queryOpenLibrary]
     : isJp
-      ? [queryOpenBd, queryGoogleBooks, queryEslite, queryBooksCom, queryOpenLibrary]
-      : [queryGoogleBooks, queryOpenLibrary, queryEslite, queryBooksCom];
+      ? [queryOpenBd, queryGoogleBooks, queryEslite, queryBooksCom, queryTaaze, queryOpenLibrary]
+      : [queryGoogleBooks, queryOpenLibrary, queryEslite, queryBooksCom, queryTaaze];
 
   let merged: ProviderPartial | null = null;
   const coverCandidates: string[] = [];

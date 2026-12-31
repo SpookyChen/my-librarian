@@ -4,6 +4,7 @@ import {
   parseBooksComSearchHtml,
   parseEsliteResponse,
   parseKingstoneSearchHtml,
+  parseTaazeSearchHtml,
 } from './parsers';
 import worker from './index';
 
@@ -12,6 +13,9 @@ describe('worker parsers & security', () => {
     expect(isAllowedCoverUrl('https://im1.book.com.tw/image/getImage?i=test')).toBe(true);
     expect(isAllowedCoverUrl('https://s.eslite.com/upload/book.jpg')).toBe(true);
     expect(isAllowedCoverUrl('https://assets.kingstone.com.tw/prodassets/abc.jpg')).toBe(true);
+    expect(isAllowedCoverUrl('https://media.taaze.tw/showLargeImage.html?sc=11100700943')).toBe(
+      true,
+    );
     expect(isAllowedCoverUrl('https://cdn.kingstone.com.tw/book/images/product/1.jpg')).toBe(true);
     expect(isAllowedCoverUrl('https://evil.example.com/phish.jpg')).toBe(false);
     expect(isAllowedCoverUrl('http://127.0.0.1:8080/secret')).toBe(false);
@@ -59,6 +63,38 @@ describe('worker parsers & security', () => {
     expect(ks?.coverUrl).toBe(
       'https://assets.kingstone.com.tw/prodassets/55562_2d247c0ecd2347772f9e1f42b4de02m.jpg',
     );
+
+    // Prefer physical card with cover over earlier eBook cards without cover
+    const ksMulti = parseKingstoneSearchHtml(`
+      <li class="displayunit search-product">
+        <img src="https://assets.kingstone.com.tw/images/noimg_load.png" />
+        <h3 class="pdnamebox"><a href="#">【電子書】長日將盡</a></h3>
+      </li>
+      <li class="displayunit search-product">
+        <img src="https://assets.kingstone.com.tw/prodassets/55562_d4eba64b17fadf9bb012e16a2b4221m.webp" />
+        <h3 class="pdnamebox"><a href="#">長日將盡【精裝珍藏版】</a></h3>
+        <div class="author">石黑一雄 &nbsp;著 商周 &nbsp;出版</div>
+      </li>
+    `);
+    expect(ksMulti?.title).toBe('長日將盡【精裝珍藏版】');
+    expect(ksMulti?.coverUrl).toContain('55562_d4eba64b17fadf9bb012e16a2b4221m.webp');
+
+    // Parse TAAZE out-of-print / used book results cleanly
+    const taaze = parseTaazeSearchHtml(`
+      <div class="media" data-TITLE_MAIN='在全世界迷路 (二手書)' data-PUBNM_MAIN='遠流出版事業股份有限公司'>
+        <div data-bg_url='//media.taaze.tw/showLargeImage.html?sc=11100700943&width=172&height=230'></div>
+        <div class='author'>作者：<a href='#'>角田光代</a></div>
+        <div class='pubDate'>出版日期：2014-04-25 </div>
+      </div>
+    `);
+    expect(taaze).toEqual({
+      title: '在全世界迷路',
+      authors: ['角田光代'],
+      publisher: '遠流出版事業股份有限公司',
+      publishedDate: '2014-04-25',
+      coverUrl: 'https://media.taaze.tw/showLargeImage.html?sc=11100700943&width=400&height=540',
+      source: 'taaze',
+    });
 
     // Must ignore "no results" pages with bestseller cards
     const ksEmpty = parseKingstoneSearchHtml(`

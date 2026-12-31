@@ -5,7 +5,7 @@ export interface WorkerBookMetadata {
   publisher?: string;
   publishedDate?: string;
   coverUrl?: string;
-  source: 'eslite' | 'books.com.tw' | 'kingstone' | 'openbd' | 'google' | 'openlibrary';
+  source: 'eslite' | 'books.com.tw' | 'kingstone' | 'taaze' | 'openbd' | 'google' | 'openlibrary';
 }
 
 export const ALLOWED_COVER_HOSTS = new Set([
@@ -15,6 +15,7 @@ export const ALLOWED_COVER_HOSTS = new Set([
   's.eslite.com',
   'assets.kingstone.com.tw',
   'cdn.kingstone.com.tw',
+  'media.taaze.tw',
   'books.google.com',
   'covers.openlibrary.org',
   'cover.openbd.jp',
@@ -37,7 +38,8 @@ export function needsCoverProxy(rawUrl: string): boolean {
       host.endsWith('book.com.tw') ||
       host.endsWith('books.com.tw') ||
       host.endsWith('eslite.com') ||
-      host.endsWith('kingstone.com.tw')
+      host.endsWith('kingstone.com.tw') ||
+      host.endsWith('taaze.tw')
     );
   } catch {
     return false;
@@ -159,37 +161,94 @@ export function parseKingstoneSearchHtml(html: string): Omit<WorkerBookMetadata,
     return null;
   }
 
-  // Scope parsing strictly to the first actual search result card
-  const cardMatch = html.match(/<li[^>]*class="[^"]*displayunit[^"]*"[^>]*>([\s\S]*?)<\/li>/i);
-  const scope = cardMatch?.[1] ?? html;
+  // Inspect all search result cards; prefer physical book cards that have a real cover over eBook cards with noimg
+  const cardMatches = [...html.matchAll(/<li[^>]*class="[^"]*displayunit[^"]*"[^>]*>([\s\S]*?)<\/li>/gi)];
+  const scopes = cardMatches.length > 0 ? cardMatches.map((m) => m[1]) : [html];
 
-  const titleRaw =
-    scope.match(/class="pdnamebox"[^>]*>[\s\S]*?<a[^>]*>([^<]+)</i)?.[1] ??
-    scope.match(/data-name="([^"]+)"/i)?.[1];
-  if (!titleRaw) return null;
+  let best: (Omit<WorkerBookMetadata, 'isbn'> & { score: number }) | null = null;
 
-  const title = decodeHtmlEntities(titleRaw)
-    .replace(/^【電子書】\s*/, '')
+  for (const scope of scopes) {
+    const titleRaw =
+      scope.match(/class="pdnamebox"[^>]*>[\s\S]*?<a[^>]*>([^<]+)</i)?.[1] ??
+      scope.match(/data-name="([^"]+)"/i)?.[1];
+    if (!titleRaw) continue;
+
+    const isEbook = titleRaw.includes('【電子書】');
+    const title = decodeHtmlEntities(titleRaw)
+      .replace(/^【電子書】\s*/, '')
+      .trim();
+
+    const imgMatch = scope.match(
+      /(https?:\/\/(?:assets|cdn)\.kingstone\.com\.tw\/(?:prodassets|book\/images\/product)\/[^"'\s)]+)/i,
+    );
+    const coverUrl = imgMatch?.[1] ? decodeHtmlEntities(imgMatch[1]) : undefined;
+
+    const authorBlock = scope
+      .match(/class="author"[^>]*>([\s\S]*?)<\/div>/i)?.[1]
+      ?.replace(/<[^>]+>/g, ' ')
+      .replace(/&nbsp;/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    const authorMatch = authorBlock?.match(/^(.+?)\s*著/);
+    const pubMatch = authorBlock?.match(/著\s*(.+?)\s*出版/);
+
+    const score = (coverUrl ? 10 : 0) + (isEbook ? 0 : 4) + (authorMatch ? 1 : 0);
+    if (!best || score > best.score) {
+      best = {
+        title,
+        authors: authorMatch?.[1] ? [authorMatch[1].trim()] : [],
+        publisher: pubMatch?.[1]?.trim(),
+        coverUrl,
+        source: 'kingstone',
+        score,
+      };
+    }
+  }
+
+  if (!best) return null;
+  const { score: _ignored, ...result } = best;
+  return result;
+}
+
+export function parseTaazeSearchHtml(html: string): Omit<WorkerBookMetadata, 'isbn'> | null {
+  const titleMatch = html.match(/data-TITLE_MAIN=['"]([^'"]+)['"]/i);
+  if (!titleMatch?.[1]) return null;
+
+  const startIdx = titleMatch.index ?? 0;
+  const scope = html.slice(startIdx, startIdx + 2500);
+
+  const title = decodeHtmlEntities(titleMatch[1])
+    .replace(/\s*[\(（]二手書[\)）]\s*$/u, '')
     .trim();
+  if (!title) return null;
 
-  const imgMatch = scope.match(
-    /(https?:\/\/(?:assets|cdn)\.kingstone\.com\.tw\/(?:prodassets|book\/images\/product)\/[^"'\s)]+)/i,
-  );
-  const authorBlock = scope
-    .match(/class="author"[^>]*>([\s\S]*?)<\/div>/i)?.[1]
-    ?.replace(/<[^>]+>/g, ' ')
-    .replace(/&nbsp;/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
+  const pubMatch = scope.match(/data-PUBNM_MAIN=['"]([^'"]+)['"]/i);
+  const publisher = pubMatch?.[1] ? decodeHtmlEntities(pubMatch[1]).trim() : undefined;
 
-  const authorMatch = authorBlock?.match(/^(.+?)\s*著/);
-  const pubMatch = authorBlock?.match(/著\s*(.+?)\s*出版/);
+  const authorBlock = scope.match(/<div[^>]*class=['"]author['"][^>]*>([\s\S]*?)<\/div>/i)?.[1];
+  const authors = authorBlock
+    ? [...authorBlock.matchAll(/<a[^>]*>([^<]+)<\/a>/gi)]
+        .map((m) => decodeHtmlEntities(m[1]).trim())
+        .filter(Boolean)
+    : [];
+
+  const pubDateMatch = scope.match(/<div[^>]*class=['"]pubDate['"][^>]*>[^0-9]*(\d{4}-\d{2}-\d{2})/i);
+  const publishedDate = pubDateMatch?.[1];
+
+  const scMatch =
+    scope.match(/showLargeImage\.html\?sc=(\d+)/i) ??
+    scope.match(/hide_org_prod_Id\d*["'][^>]*value=["'](\d+)["']/i);
+  const coverUrl = scMatch?.[1]
+    ? `https://media.taaze.tw/showLargeImage.html?sc=${scMatch[1]}&width=400&height=540`
+    : undefined;
 
   return {
     title,
-    authors: authorMatch?.[1] ? [authorMatch[1].trim()] : [],
-    publisher: pubMatch?.[1]?.trim(),
-    coverUrl: imgMatch?.[1] ? decodeHtmlEntities(imgMatch[1]) : undefined,
-    source: 'kingstone',
+    authors,
+    publisher,
+    publishedDate,
+    coverUrl,
+    source: 'taaze',
   };
 }
