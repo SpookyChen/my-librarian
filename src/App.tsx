@@ -3,7 +3,6 @@ import {
   ArrowDownWideNarrow,
   ArrowUpNarrowWide,
   Barcode,
-  BookMarked,
   Cloud,
   CloudDownload,
   CloudOff,
@@ -757,9 +756,7 @@ export function App() {
       >
         <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-4 py-3">
           <div className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-amber-400/15 text-amber-400 ring-1 ring-amber-400/30">
-              <BookMarked className="h-5 w-5" />
-            </div>
+            <img src="./icon.svg" alt="" className="h-9 w-9 rounded-xl" />
             <div>
               <div className="flex items-center gap-2">
                 <h1 className="text-base font-bold tracking-tight text-slate-50">Librarian</h1>
