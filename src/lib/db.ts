@@ -7,6 +7,13 @@ export interface TombstoneRecord {
   deletedAt: string;
 }
 
+export interface CoverCacheRecord {
+  isbn: string;
+  dataUrl: string;
+  coverPath?: string;
+  updatedAt: string;
+}
+
 interface LibrarianDbSchema extends DBSchema {
   books: {
     key: string;
@@ -20,17 +27,21 @@ interface LibrarianDbSchema extends DBSchema {
     key: string;
     value: TombstoneRecord;
   };
+  covers: {
+    key: string;
+    value: CoverCacheRecord;
+  };
 }
 
 const DB_NAME = 'librarian-db';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 
 let dbPromise: Promise<IDBPDatabase<LibrarianDbSchema>> | null = null;
 
 function getDb(): Promise<IDBPDatabase<LibrarianDbSchema>> {
   if (!dbPromise) {
     dbPromise = openDB<LibrarianDbSchema>(DB_NAME, DB_VERSION, {
-      upgrade(db) {
+      async upgrade(db, oldVersion, _newVersion, tx) {
         if (!db.objectStoreNames.contains('books')) {
           const store = db.createObjectStore('books', { keyPath: 'isbn' });
           store.createIndex('by-scannedAt', 'scannedAt');
@@ -39,12 +50,48 @@ function getDb(): Promise<IDBPDatabase<LibrarianDbSchema>> {
         if (!db.objectStoreNames.contains('tombstones')) {
           db.createObjectStore('tombstones', { keyPath: 'isbn' });
         }
+        if (!db.objectStoreNames.contains('covers')) {
+          db.createObjectStore('covers', { keyPath: 'isbn' });
+        }
+
+        // v3 migration: move heavy inline coverDataUrl blobs out of `books` into `covers`
+        // so loading thousands of book records stays lightweight (~300B/book)
+        if (oldVersion > 0 && oldVersion < 3) {
+          const bookStore = tx.objectStore('books');
+          const coverStore = tx.objectStore('covers');
+          let cursor = await bookStore.openCursor();
+          while (cursor) {
+            const book = cursor.value;
+            if (book.coverDataUrl) {
+              await coverStore.put({
+                isbn: book.isbn,
+                dataUrl: book.coverDataUrl,
+                coverPath: book.coverPath,
+                updatedAt: book.updatedAt,
+              });
+              const slim = { ...book };
+              delete slim.coverDataUrl;
+              await cursor.update(slim);
+            }
+            cursor = await cursor.continue();
+          }
+        }
       },
     });
   }
   return dbPromise;
 }
 
+function stripInlineCover(book: BookRecord): BookRecord {
+  if (!book.coverDataUrl) return book;
+  const slim = { ...book };
+  delete slim.coverDataUrl;
+  return slim;
+}
+
+/**
+ * Returns lightweight book metadata records (without inline Base64 cover blobs) for fast startup & sorting.
+ */
 export async function getAllBooks(): Promise<BookRecord[]> {
   const db = await getDb();
   const rows = await db.getAll('books');
@@ -56,18 +103,86 @@ export async function getBook(isbn: string): Promise<BookRecord | undefined> {
   return db.get('books', isbn);
 }
 
+/**
+ * Load a single book together with its cached local coverDataUrl (used when opening edit modal).
+ */
+export async function getBookWithCover(isbn: string): Promise<BookRecord | undefined> {
+  const db = await getDb();
+  const [book, cover] = await Promise.all([db.get('books', isbn), db.get('covers', isbn)]);
+  if (!book) return undefined;
+  return cover ? { ...book, coverDataUrl: cover.dataUrl } : book;
+}
+
+export async function getCoverDataUrl(isbn: string): Promise<string | undefined> {
+  const db = await getDb();
+  const record = await db.get('covers', isbn);
+  return record?.dataUrl;
+}
+
+/**
+ * Batch-read cached covers ONLY for the currently visible page of books.
+ */
+export async function getCoversBatch(isbns: string[]): Promise<Record<string, string>> {
+  if (isbns.length === 0) return {};
+  const db = await getDb();
+  const tx = db.transaction('covers', 'readonly');
+  const results = await Promise.all(isbns.map((isbn) => tx.store.get(isbn)));
+  await tx.done;
+
+  const map: Record<string, string> = {};
+  for (const row of results) {
+    if (row?.dataUrl) {
+      map[row.isbn] = row.dataUrl;
+    }
+  }
+  return map;
+}
+
+export async function getAllCoverRecords(): Promise<CoverCacheRecord[]> {
+  const db = await getDb();
+  return db.getAll('covers');
+}
+
+export async function putCoverDataUrl(
+  isbn: string,
+  dataUrl: string,
+  coverPath?: string,
+): Promise<void> {
+  const db = await getDb();
+  await db.put('covers', {
+    isbn,
+    dataUrl,
+    coverPath,
+    updatedAt: new Date().toISOString(),
+  });
+}
+
+export async function deleteCoverDataUrl(isbn: string): Promise<void> {
+  const db = await getDb();
+  await db.delete('covers', isbn);
+}
+
 export async function putBook(book: BookRecord): Promise<void> {
   const db = await getDb();
-  const tx = db.transaction(['books', 'tombstones'], 'readwrite');
-  await tx.objectStore('books').put(book);
+  const tx = db.transaction(['books', 'tombstones', 'covers'], 'readwrite');
+  await tx.objectStore('books').put(stripInlineCover(book));
   await tx.objectStore('tombstones').delete(book.isbn);
+  if (book.coverDataUrl) {
+    await tx.objectStore('covers').put({
+      isbn: book.isbn,
+      dataUrl: book.coverDataUrl,
+      coverPath: book.coverPath,
+      updatedAt: book.updatedAt,
+    });
+  }
   await tx.done;
 }
 
 export async function deleteBook(isbn: string): Promise<void> {
   const db = await getDb();
-  const tx = db.transaction(['books', 'tombstones'], 'readwrite');
+  const tx = db.transaction(['books', 'tombstones', 'covers'], 'readwrite');
   await tx.objectStore('books').delete(isbn);
+  await tx.objectStore('covers').delete(isbn);
   await tx.objectStore('tombstones').put({ isbn, deletedAt: new Date().toISOString() });
   await tx.done;
 }
@@ -87,13 +202,27 @@ export async function applySyncedState(
   deleted: Record<string, string>,
 ): Promise<void> {
   const db = await getDb();
-  const tx = db.transaction(['books', 'tombstones'], 'readwrite');
+  const tx = db.transaction(['books', 'tombstones', 'covers'], 'readwrite');
   const bookStore = tx.objectStore('books');
   const tombStore = tx.objectStore('tombstones');
+  const coverStore = tx.objectStore('covers');
 
   await bookStore.clear();
   for (const book of books) {
-    await bookStore.put(book);
+    await bookStore.put(stripInlineCover(book));
+    if (book.coverDataUrl) {
+      await coverStore.put({
+        isbn: book.isbn,
+        dataUrl: book.coverDataUrl,
+        coverPath: book.coverPath,
+        updatedAt: book.updatedAt,
+      });
+    }
+  }
+
+  // Clean up cached covers for books deleted on another device
+  for (const isbn of Object.keys(deleted)) {
+    await coverStore.delete(isbn);
   }
 
   await tombStore.clear();
@@ -114,7 +243,6 @@ export function mergeBookRecords(local: BookRecord | undefined, incoming: BookRe
   if (local.lookupStatus === 'manual' && incoming.lookupStatus !== 'manual') {
     return {
       ...local,
-      // Still adopt coverPath if background sync/Actions persisted the cover file
       coverPath: local.coverPath || incoming.coverPath,
     };
   }
@@ -170,9 +298,10 @@ export async function importBooksJson(rawJson: string): Promise<{ added: number;
   let added = 0;
   let updated = 0;
 
-  const tx = db.transaction(['books', 'tombstones'], 'readwrite');
+  const tx = db.transaction(['books', 'tombstones', 'covers'], 'readwrite');
   const bookStore = tx.objectStore('books');
   const tombStore = tx.objectStore('tombstones');
+  const coverStore = tx.objectStore('covers');
 
   for (const raw of list) {
     const isbn = normalizeIsbn(raw.isbn ?? '');
@@ -199,7 +328,15 @@ export async function importBooksJson(rawJson: string): Promise<{ added: number;
     };
 
     const merged = mergeBookRecords(existing, sanitized);
-    await bookStore.put(merged);
+    if (merged.coverDataUrl) {
+      await coverStore.put({
+        isbn,
+        dataUrl: merged.coverDataUrl,
+        coverPath: merged.coverPath,
+        updatedAt: merged.updatedAt,
+      });
+    }
+    await bookStore.put(stripInlineCover(merged));
     await tombStore.delete(isbn);
     if (existing) updated++;
     else added++;

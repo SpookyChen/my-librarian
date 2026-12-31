@@ -1,5 +1,12 @@
 import type { BookRecord, BooksExportPayload, GitHubSyncConfig } from '../types/book';
-import { applySyncedState, getAllBooks, getAllTombstones, mergeBookRecords } from './db';
+import {
+  applySyncedState,
+  getAllBooks,
+  getAllCoverRecords,
+  getAllTombstones,
+  mergeBookRecords,
+  putCoverDataUrl,
+} from './db';
 import { fetchAndCompressCover, sanitizeCoverUrlForStorage } from './cover';
 
 const CONFIG_STORAGE_KEY = 'librarian.syncConfig.v1';
@@ -226,7 +233,7 @@ async function uploadLocalCover(
 }
 
 /** Download a private repo cover file into a local data URL so <img> works without auth headers */
-async function downloadPrivateCover(
+export async function downloadPrivateCover(
   config: GitHubSyncConfig,
   coverPath: string,
 ): Promise<string | null> {
@@ -291,11 +298,14 @@ export interface SyncResult {
  * Full two-way GitHub Repo sync with 409 Conflict auto-retry and private cover syncing.
  */
 export async function syncWithGitHub(config: GitHubSyncConfig, attempt = 0): Promise<SyncResult> {
-  const [localBooks, localDeleted, remote] = await Promise.all([
+  const [localBooks, localDeleted, localCovers, remote] = await Promise.all([
     getAllBooks(),
     getAllTombstones(),
+    getAllCoverRecords(),
     fetchRemoteBooksFile(config),
   ]);
+
+  const localCoverMap = new Map(localCovers.map((c) => [c.isbn, c]));
 
   const { books: mergedBooks, deleted: mergedDeleted } = mergeLibraryStates(
     localBooks,
@@ -308,10 +318,16 @@ export async function syncWithGitHub(config: GitHubSyncConfig, attempt = 0): Pro
 
   // 0. Migrate any legacy books that stored a Worker /cover?url=... URL without local WebP yet
   for (const book of mergedBooks) {
-    if (!book.coverDataUrl && !book.coverPath && book.coverUrl?.includes('/cover?url=')) {
+    const cached = localCoverMap.get(book.isbn);
+    if (!cached && !book.coverPath && book.coverUrl?.includes('/cover?url=')) {
       const compressed = await fetchAndCompressCover(book.coverUrl);
       if (compressed) {
-        book.coverDataUrl = compressed;
+        await putCoverDataUrl(book.isbn, compressed);
+        localCoverMap.set(book.isbn, {
+          isbn: book.isbn,
+          dataUrl: compressed,
+          updatedAt: new Date().toISOString(),
+        });
       }
     }
     if (book.coverUrl) {
@@ -319,24 +335,17 @@ export async function syncWithGitHub(config: GitHubSyncConfig, attempt = 0): Pro
     }
   }
 
-  // 1. Upload locally-compressed covers (from Worker or camera capture) to covers/{isbn}.webp
+  // 1. Upload locally-compressed covers (from Worker or camera capture) that aren't in Data Repo yet
+  // Note: Remote covers (coverPath) are fetched LAZILY per visible page via usePageCovers so syncing
+  // 1,000+ books on a new device completes in ~1-2 seconds instead of blocking on hundreds of images.
   for (const book of mergedBooks) {
-    if (book.coverDataUrl && !book.coverPath) {
-      const uploadedPath = await uploadLocalCover(config, book.isbn, book.coverDataUrl);
+    const cached = localCoverMap.get(book.isbn);
+    if (cached?.dataUrl && !book.coverPath) {
+      const uploadedPath = await uploadLocalCover(config, book.isbn, cached.dataUrl);
       if (uploadedPath) {
         book.coverPath = uploadedPath;
         book.updatedAt = new Date().toISOString();
-        coversSynced++;
-      }
-    }
-  }
-
-  // 2. Download private repo covers created by Phase 3 GitHub Actions / another device
-  for (const book of mergedBooks) {
-    if (book.coverPath && !book.coverDataUrl) {
-      const dataUrl = await downloadPrivateCover(config, book.coverPath);
-      if (dataUrl) {
-        book.coverDataUrl = dataUrl;
+        await putCoverDataUrl(book.isbn, cached.dataUrl, uploadedPath);
         coversSynced++;
       }
     }

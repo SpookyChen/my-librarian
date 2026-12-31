@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDownWideNarrow,
   ArrowUpNarrowWide,
@@ -10,6 +10,7 @@ import {
   Download,
   Keyboard,
   LayoutGrid,
+  LayoutList,
   List,
   Loader2,
   Plus,
@@ -22,9 +23,11 @@ import {
 import type { BookRecord, GitHubSyncConfig, ReadingStatus, WorkerConfig } from './types/book';
 import {
   deleteBook,
+  deleteCoverDataUrl,
   exportBooksJson,
   getAllBooks,
   getBook,
+  getBookWithCover,
   importBooksJson,
   putBook,
 } from './lib/db';
@@ -42,23 +45,47 @@ import {
   type SortConfig,
   type SortField,
 } from './lib/sort';
+import {
+  DEFAULT_PAGE_SIZE,
+  PAGE_SIZE_OPTIONS,
+  paginateItems,
+  type PageSizeOption,
+} from './lib/pagination';
 import { useHidScanner } from './hooks/useHidScanner';
+import { usePageCovers } from './hooks/usePageCovers';
 import { ScannerModal } from './components/ScannerModal';
 import { BookCard } from './components/BookCard';
+import { BookCompactRow } from './components/BookCompactRow';
+import { PaginationBar } from './components/PaginationBar';
 import { BookFormModal } from './components/BookFormModal';
 import { SyncSettingsModal } from './components/SyncSettingsModal';
 
 type FilterMode = 'all' | ReadingStatus | 'pending';
-type ViewMode = 'grid' | 'list';
+type ViewMode = 'grid' | 'compact' | 'list';
 
 const VIEW_MODE_STORAGE_KEY = 'librarian.viewMode.v1';
 const SORT_STORAGE_KEY = 'librarian.sort.v1';
+const PAGE_SIZE_STORAGE_KEY = 'librarian.pageSize.v1';
 
 function loadViewMode(): ViewMode {
   try {
-    return localStorage.getItem(VIEW_MODE_STORAGE_KEY) === 'list' ? 'list' : 'grid';
+    const raw = localStorage.getItem(VIEW_MODE_STORAGE_KEY);
+    if (raw === 'list' || raw === 'compact' || raw === 'grid') return raw;
+    return 'grid';
   } catch {
     return 'grid';
+  }
+}
+
+function loadPageSize(): PageSizeOption {
+  try {
+    const num = Number(localStorage.getItem(PAGE_SIZE_STORAGE_KEY));
+    if ((PAGE_SIZE_OPTIONS as readonly number[]).includes(num)) {
+      return num as PageSizeOption;
+    }
+    return DEFAULT_PAGE_SIZE;
+  } catch {
+    return DEFAULT_PAGE_SIZE;
   }
 }
 
@@ -123,12 +150,16 @@ export function App() {
   const [formOpen, setFormOpen] = useState(false);
   const [prefillIsbn, setPrefillIsbn] = useState<string | undefined>(undefined);
 
-  // Filter / search / sort / view state
+  // Filter / search / sort / view / pagination state
   const [quickIsbn, setQuickIsbn] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
+  const deferredSearchQuery = useDeferredValue(searchQuery);
   const [filter, setFilter] = useState<FilterMode>('all');
   const [viewMode, setViewMode] = useState<ViewMode>(() => loadViewMode());
   const [sortConfig, setSortConfig] = useState<SortConfig>(() => loadSortConfig());
+  const [currentPage, setCurrentPage] = useState(1);
+  const [pageSize, setPageSize] = useState<PageSizeOption>(() => loadPageSize());
+  const [coverRevision, setCoverRevision] = useState(0);
   const [toast, setToast] = useState<ToastState | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -158,7 +189,14 @@ export function App() {
   const reloadBooks = useCallback(async () => {
     const list = await getAllBooks();
     setBooks(list);
+    setCoverRevision((r) => r + 1);
     setLoading(false);
+  }, []);
+
+  const openBookEditor = useCallback(async (book: BookRecord) => {
+    const full = (await getBookWithCover(book.isbn)) ?? book;
+    setEditingBook(full);
+    setFormOpen(true);
   }, []);
 
   const runSync = useCallback(
@@ -269,7 +307,7 @@ export function App() {
       });
 
       await reloadBooks();
-      const latest = (await getBook(draft.isbn)) ?? draft;
+      const latest = (await getBookWithCover(draft.isbn)) ?? draft;
       if (timedOut && latest.lookupStatus === 'pending') {
         showToast('info', 'GitHub Actions 仍在背景查詢博客來／誠品，稍後點「同步」即可拉回結果');
       }
@@ -438,8 +476,7 @@ export function App() {
             label: '編輯',
             onClick: () => {
               setScannerOpen(false);
-              setEditingBook(existing);
-              setFormOpen(true);
+              void openBookEditor(existing);
             },
           },
         );
@@ -570,16 +607,19 @@ export function App() {
     void handleIsbnDetected(isbn, false);
   };
 
-  const handleCycleStatus = async (book: BookRecord) => {
-    const updated: BookRecord = {
-      ...book,
-      status: STATUS_CYCLE[book.status],
-      updatedAt: new Date().toISOString(),
-    };
-    await putBook(updated);
-    await reloadBooks();
-    scheduleAutoSync(syncConfig);
-  };
+  const handleCycleStatus = useCallback(
+    async (book: BookRecord) => {
+      const updated: BookRecord = {
+        ...book,
+        status: STATUS_CYCLE[book.status],
+        updatedAt: new Date().toISOString(),
+      };
+      await putBook(updated);
+      await reloadBooks();
+      scheduleAutoSync(syncConfig);
+    },
+    [reloadBooks, scheduleAutoSync, syncConfig],
+  );
 
   const handleExport = async () => {
     const json = await exportBooksJson();
@@ -614,7 +654,7 @@ export function App() {
   );
 
   const filteredBooks = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
+    const q = deferredSearchQuery.trim().toLowerCase();
     const matched = books.filter((b) => {
       if (filter === 'pending') {
         if (b.lookupStatus !== 'pending' && b.lookupStatus !== 'needs_agent') return false;
@@ -632,7 +672,39 @@ export function App() {
       );
     });
     return sortBooks(matched, sortConfig);
-  }, [books, filter, searchQuery, sortConfig]);
+  }, [books, filter, deferredSearchQuery, sortConfig]);
+
+  // Reset to page 1 whenever search, filter, sort, or page size changes
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [deferredSearchQuery, filter, sortConfig, pageSize]);
+
+  const paginated = useMemo(
+    () => paginateItems(filteredBooks, currentPage, pageSize),
+    [filteredBooks, currentPage, pageSize],
+  );
+
+  // Lazily load cached/private covers ONLY for the currently visible page (zero cover I/O in pure list mode)
+  const pageCovers = usePageCovers(
+    paginated.items,
+    viewMode !== 'list',
+    syncConfig,
+    coverRevision,
+  );
+
+  const handlePageChange = (nextPage: number) => {
+    setCurrentPage(nextPage);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handlePageSizeChange = (nextSize: PageSizeOption) => {
+    setPageSize(nextSize);
+    try {
+      localStorage.setItem(PAGE_SIZE_STORAGE_KEY, String(nextSize));
+    } catch {
+      // Ignore storage quota errors
+    }
+  };
 
   const handleChangeViewMode = (mode: ViewMode) => {
     setViewMode(mode);
@@ -895,7 +967,7 @@ export function App() {
               </button>
             </div>
 
-            {/* View Mode Toggle: Grid vs Title-only List */}
+            {/* View Mode Toggle: Grid / Compact Thumbnail List / Title-only List */}
             <div
               role="group"
               aria-label="顯示模式"
@@ -916,9 +988,22 @@ export function App() {
               </button>
               <button
                 type="button"
+                onClick={() => handleChangeViewMode('compact')}
+                title="小圖示列表（左圖右書名）"
+                aria-label="小圖示列表"
+                className={`rounded-lg p-1.5 transition ${
+                  viewMode === 'compact'
+                    ? 'bg-amber-400 text-slate-950'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <LayoutList className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
                 onClick={() => handleChangeViewMode('list')}
-                title="列表顯示（只顯示書名）"
-                aria-label="列表顯示"
+                title="純文字列表（只顯示書名）"
+                aria-label="純文字列表"
                 className={`rounded-lg p-1.5 transition ${
                   viewMode === 'list'
                     ? 'bg-amber-400 text-slate-950'
@@ -1002,36 +1087,60 @@ export function App() {
               </div>
             )}
           </div>
-        ) : viewMode === 'list' ? (
-          <ul className="divide-y divide-slate-800/80 overflow-hidden rounded-2xl border border-slate-800/90 bg-slate-900/60">
-            {filteredBooks.map((book) => (
-              <li key={book.isbn}>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setEditingBook(book);
-                    setFormOpen(true);
-                  }}
-                  className="w-full px-4 py-3 text-left text-sm font-medium text-slate-100 transition hover:bg-slate-800/70 hover:text-amber-200"
-                >
-                  {book.title}
-                </button>
-              </li>
-            ))}
-          </ul>
         ) : (
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
-            {filteredBooks.map((book) => (
-              <BookCard
-                key={book.isbn}
-                book={book}
-                onSelect={(selected) => {
-                  setEditingBook(selected);
-                  setFormOpen(true);
-                }}
-                onCycleStatus={handleCycleStatus}
-              />
-            ))}
+          <div className="space-y-4">
+            {viewMode === 'list' ? (
+              <ul className="divide-y divide-slate-800/80 overflow-hidden rounded-2xl border border-slate-800/90 bg-slate-900/60">
+                {paginated.items.map((book) => (
+                  <li
+                    key={book.isbn}
+                    style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 48px' }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => void openBookEditor(book)}
+                      className="w-full px-4 py-3 text-left text-sm font-medium text-slate-100 transition hover:bg-slate-800/70 hover:text-amber-200"
+                    >
+                      {book.title}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            ) : viewMode === 'compact' ? (
+              <ul className="divide-y divide-slate-800/80 overflow-hidden rounded-2xl border border-slate-800/90 bg-slate-900/60">
+                {paginated.items.map((book) => (
+                  <BookCompactRow
+                    key={book.isbn}
+                    book={book}
+                    coverDataUrl={pageCovers[book.isbn]}
+                    onSelect={(selected) => void openBookEditor(selected)}
+                  />
+                ))}
+              </ul>
+            ) : (
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+                {paginated.items.map((book) => (
+                  <BookCard
+                    key={book.isbn}
+                    book={book}
+                    coverDataUrl={pageCovers[book.isbn]}
+                    onSelect={(selected) => void openBookEditor(selected)}
+                    onCycleStatus={handleCycleStatus}
+                  />
+                ))}
+              </div>
+            )}
+
+            <PaginationBar
+              page={paginated.page}
+              totalPages={paginated.totalPages}
+              totalItems={paginated.totalItems}
+              startIndex={paginated.startIndex}
+              endIndex={paginated.endIndex}
+              pageSize={pageSize}
+              onPageChange={handlePageChange}
+              onPageSizeChange={handlePageSizeChange}
+            />
           </div>
         )}
       </main>
@@ -1057,6 +1166,9 @@ export function App() {
           setEditingBook(null);
         }}
         onSave={async (book) => {
+          if (!book.coverDataUrl) {
+            await deleteCoverDataUrl(book.isbn);
+          }
           await putBook(book);
           await reloadBooks();
           scheduleAutoSync(syncConfig, book.lookupStatus === 'pending' ? [book.isbn] : undefined);

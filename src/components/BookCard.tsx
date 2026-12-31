@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { memo, useEffect, useState } from 'react';
 import { BookOpen, Clock, Sparkles } from 'lucide-react';
 import type { BookRecord, ReadingStatus } from '../types/book';
 import { getDisplayCover } from '../lib/cover';
@@ -6,6 +6,7 @@ import { formatIsbn } from '../lib/isbn';
 
 interface BookCardProps {
   book: BookRecord;
+  coverDataUrl?: string;
   onSelect: (book: BookRecord) => void;
   onCycleStatus: (book: BookRecord) => void;
 }
@@ -25,9 +26,17 @@ const STATUS_META: Record<ReadingStatus, { label: string; className: string }> =
   },
 };
 
-export function BookCard({ book, onSelect, onCycleStatus }: BookCardProps) {
+export const BookCard = memo(function BookCard({
+  book,
+  coverDataUrl,
+  onSelect,
+  onCycleStatus,
+}: BookCardProps) {
   const [imgFailed, setImgFailed] = useState(false);
-  const rawCoverSrc = getDisplayCover(book);
+  const rawCoverSrc = getDisplayCover({
+    coverDataUrl: coverDataUrl || book.coverDataUrl,
+    coverUrl: book.coverUrl,
+  });
 
   useEffect(() => {
     setImgFailed(false);
@@ -39,6 +48,7 @@ export function BookCard({ book, onSelect, onCycleStatus }: BookCardProps) {
   return (
     <article
       onClick={() => onSelect(book)}
+      style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 340px' }}
       className="group flex cursor-pointer flex-col overflow-hidden rounded-2xl border border-slate-800/90 bg-slate-900/80 transition hover:border-amber-400/50 hover:bg-slate-900"
     >
       {/* Cover */}
@@ -48,6 +58,7 @@ export function BookCard({ book, onSelect, onCycleStatus }: BookCardProps) {
             src={coverSrc}
             alt={book.title}
             loading="lazy"
+            decoding="async"
             onError={() => setImgFailed(true)}
             className="h-full w-full object-cover transition duration-300 group-hover:scale-[1.03]"
           />
@@ -115,4 +126,4 @@ export function BookCard({ book, onSelect, onCycleStatus }: BookCardProps) {
       </div>
     </article>
   );
-}
+});
