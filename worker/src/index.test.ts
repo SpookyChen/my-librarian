@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   expandCoverCandidates,
   isAllowedCoverUrl,
+  parseBooksComProductHtml,
   parseBooksComSearchHtml,
   parseEsliteResponse,
   parseKingstoneSearchHtml,
@@ -46,11 +47,30 @@ describe('worker parsers & security', () => {
     expect(eslite?.title).toBe('青瓷');
     expect(eslite?.publishedDate).toBe('2026-08-01');
 
-    const books = parseBooksComSearchHtml(
-      `<a href="//search.books.com.tw/redirect/move/key/9789573273790/area/mid_name/item/0010633653/page/1" title="在全世界迷路"></a>`,
-    );
+    const books = parseBooksComSearchHtml(`
+      <div class="table-td">
+        <a href="//search.books.com.tw/redirect/move/key/9789573273790/area/mid_name/item/0010633653/page/1" title="在全世界迷路"></a>
+        <p class="author">作者：<a rel="go_author" href="#">角田光代</a> 出版社：<a rel="mid_publish" href="#">遠流</a> 出版日期：2014/4/25</p>
+      </div>
+    `);
     expect(books?.title).toBe('在全世界迷路');
+    expect(books?.authors).toEqual(['角田光代']);
+    expect(books?.publisher).toBe('遠流');
+    expect(books?.publishedDate).toBe('2014-04-25');
     expect(books?.coverUrl).toContain('0010633653.jpg');
+
+    const booksProd = parseBooksComProductHtml(`
+      <meta property="og:title" content="巴別塔學院｜博客來" />
+      <meta property="og:image" content="//im1.book.com.tw/image/getImage?i=test.jpg" />
+      <script type="application/ld+json">{"datePublished":"2023-07-27"}</script>
+      <li>作者：<a href="#">匡靈秀</a></li>
+      <li>出版社：<a href="#"><span>臉譜</span></a></li>
+      <li>出版日期：2023/07/27</li>
+    `);
+    expect(booksProd?.title).toBe('巴別塔學院');
+    expect(booksProd?.authors).toEqual(['匡靈秀']);
+    expect(booksProd?.publisher).toBe('臉譜');
+    expect(booksProd?.publishedDate).toBe('2023-07-27');
 
     const ks = parseKingstoneSearchHtml(`
       <li class="displayunit search-product">

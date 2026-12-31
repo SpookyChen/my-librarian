@@ -152,18 +152,38 @@ export function parseEsliteResponse(
   };
 }
 
+function normalizeYmdDate(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const m = /(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/.exec(raw);
+  if (!m) return undefined;
+  return `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
+}
+
 export function parseBooksComSearchHtml(html: string): {
   itemId: string | null;
   title?: string;
+  authors?: string[];
+  publisher?: string;
+  publishedDate?: string;
   coverUrl?: string;
 } | null {
   const itemMatch = html.match(/redirect\/move\/key\/[^"']+\/item\/([0-9A-Za-z]+)/);
   const itemId = itemMatch?.[1] ?? null;
 
+  // Scope metadata extraction around the matched product card to avoid picking up unrelated sidebar items
+  const scope =
+    itemMatch?.index !== undefined
+      ? html.slice(Math.max(0, itemMatch.index - 1200), itemMatch.index + 3200)
+      : html;
+
   let coverUrl: string | undefined;
-  const imgMatch = html.match(
-    /(?:data-src|src)=["'](https?:\/\/im\d*\.book\.com\.tw\/image\/getImage\?[^"']+)["']/i,
-  );
+  const imgMatch =
+    scope.match(
+      /(?:data-src|src)=["'](https?:\/\/im\d*\.book\.com\.tw\/image\/getImage\?[^"']+)["']/i,
+    ) ??
+    html.match(
+      /(?:data-src|src)=["'](https?:\/\/im\d*\.book\.com\.tw\/image\/getImage\?[^"']+)["']/i,
+    );
   if (imgMatch?.[1]) {
     const raw = decodeHtmlEntities(imgMatch[1]);
     coverUrl = raw.replace(/([?&])w=\d+/i, '$1w=600').replace(/&h=\d+/i, '');
@@ -184,12 +204,38 @@ export function parseBooksComSearchHtml(html: string): {
     }
   }
 
+  const authors = [
+    ...scope.matchAll(/<a[^>]*rel=["']go_author["'][^>]*>([^<]+)<\/a>/gi),
+  ]
+    .map((m) => decodeHtmlEntities(m[1]).trim())
+    .filter(Boolean);
+
+  const publisherRaw =
+    scope.match(/<a[^>]*rel=["']mid_publish["'][^>]*>([^<]+)<\/a>/i)?.[1] ??
+    scope.match(/出版社[：:]\s*(?:<[^>]+>\s*)*([^<\s,，]+)/i)?.[1];
+  const publisher = publisherRaw ? decodeHtmlEntities(publisherRaw).trim() : undefined;
+
+  const dateRaw =
+    scope.match(/出版日期[：:]\s*(?:<[^>]+>\s*)*(\d{4}[-/.]\d{1,2}[-/.]\d{1,2})/i)?.[1] ??
+    scope.match(/class=["'][^"']*list-date[^"']*["'][^>]*>[\s\S]*?(\d{4}[-/.]\d{1,2}[-/.]\d{1,2})/i)?.[1];
+  const publishedDate = normalizeYmdDate(dateRaw);
+
   if (!itemId && !coverUrl) return null;
-  return { itemId, title, coverUrl };
+  return {
+    itemId,
+    title,
+    ...(authors.length > 0 ? { authors: [...new Set(authors)] } : {}),
+    ...(publisher ? { publisher } : {}),
+    ...(publishedDate ? { publishedDate } : {}),
+    coverUrl,
+  };
 }
 
 export function parseBooksComProductHtml(html: string): {
   title?: string;
+  authors?: string[];
+  publisher?: string;
+  publishedDate?: string;
   coverUrl?: string;
 } | null {
   const ogTitle = html.match(/property=["']og:title["'][^>]*content=["']([^"']+)["']/i)?.[1];
@@ -200,8 +246,32 @@ export function parseBooksComProductHtml(html: string): {
         .trim()
     : undefined;
   const coverUrl = ogImage ? decodeHtmlEntities(ogImage).replace(/^\/\//, 'https://') : undefined;
-  if (!title && !coverUrl) return null;
-  return { title, coverUrl };
+
+  const dateRaw =
+    html.match(/"datePublished"\s*:\s*"(\d{4}[-/.]\d{1,2}[-/.]\d{1,2})/i)?.[1] ??
+    html.match(/出版日期[：:]\s*(?:<[^>]+>\s*)*(\d{4}[-/.]\d{1,2}[-/.]\d{1,2})/i)?.[1];
+  const publishedDate = normalizeYmdDate(dateRaw);
+
+  const authorBlock = html.match(/作者[：:]\s*([\s\S]{0,600}?)<\/li>/i)?.[1];
+  const authors = authorBlock
+    ? [...authorBlock.matchAll(/<a[^>]*>([^<]+)<\/a>/gi)]
+        .map((m) => decodeHtmlEntities(m[1]).trim())
+        .filter((name) => Boolean(name) && !/追蹤|新功能|確定|取消/.test(name))
+    : [];
+
+  const publisherRaw = html.match(
+    /出版社[：:]\s*(?:<a[^>]*>)?\s*(?:<span[^>]*>)?\s*([^<]+)/i,
+  )?.[1];
+  const publisher = publisherRaw ? decodeHtmlEntities(publisherRaw).trim() : undefined;
+
+  if (!title && !coverUrl && !publishedDate) return null;
+  return {
+    title,
+    ...(authors.length > 0 ? { authors: [...new Set(authors)] } : {}),
+    ...(publisher ? { publisher } : {}),
+    ...(publishedDate ? { publishedDate } : {}),
+    coverUrl,
+  };
 }
 
 export function parseKingstoneSearchHtml(html: string): Omit<WorkerBookMetadata, 'isbn'> | null {

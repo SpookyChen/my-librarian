@@ -87,8 +87,9 @@ async function queryBooksCom(isbn: string): Promise<ProviderPartial | null> {
   const parsed = parseBooksComSearchHtml(html);
   if (!parsed) return null;
 
-  let { title, coverUrl } = parsed;
-  if (!title && parsed.itemId) {
+  let { title, coverUrl, publisher, publishedDate } = parsed;
+  let authors = parsed.authors ?? [];
+  if (parsed.itemId && (!title || !publishedDate || authors.length === 0 || !publisher)) {
     const prodRes = await fetchWithTimeout(`https://www.books.com.tw/products/${parsed.itemId}`, {
       headers: { ...BROWSER_HEADERS, Referer: 'https://search.books.com.tw/' },
     });
@@ -96,13 +97,18 @@ async function queryBooksCom(isbn: string): Promise<ProviderPartial | null> {
       const prod = parseBooksComProductHtml(await prodRes.text());
       title = title || prod?.title;
       coverUrl = coverUrl || prod?.coverUrl;
+      if (authors.length === 0 && prod?.authors?.length) authors = prod.authors;
+      publisher = publisher || prod?.publisher;
+      publishedDate = publishedDate || prod?.publishedDate;
     }
   }
 
   if (!title && !coverUrl) return null;
   return {
     title,
-    authors: [],
+    authors,
+    publisher,
+    publishedDate,
     coverUrl,
     source: 'books.com.tw',
   };
@@ -373,7 +379,7 @@ async function handleLookup(isbn: string, workerOrigin: string, env: Env): Promi
       );
     }
 
-    if (merged.title && merged.authors.length > 0 && verifiedRawCover) {
+    if (merged.title && merged.authors.length > 0 && merged.publishedDate && verifiedRawCover) {
       break;
     }
   }
