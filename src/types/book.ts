@@ -15,7 +15,7 @@ export interface BookRecord {
   coverUrl?: string;
   /** Relative path in Data Repo (e.g., covers/9789861234567.webp) for Phase 2/3 */
   coverPath?: string;
-  /** Local compressed WebP/JPEG data URL (from camera capture or local cache) */
+  /** Local compressed WebP/JPEG data URL (kept local in IndexedDB, omitted from books.json) */
   coverDataUrl?: string;
   source: BookSource;
   lookupStatus: LookupStatus;
@@ -30,4 +30,15 @@ export interface BooksExportPayload {
   version: 1;
   exportedAt: string;
   books: BookRecord[];
+  /** Optional tombstones map (isbn -> deletedAt ISO timestamp) for cross-device delete sync */
+  deleted?: Record<string, string>;
+}
+
+export interface GitHubSyncConfig {
+  owner: string;
+  repo: string;
+  branch: string;
+  filePath: string;
+  token: string;
+  autoSync: boolean;
 }

@@ -2,6 +2,11 @@ import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
 import type { BookRecord, BooksExportPayload } from '../types/book';
 import { normalizeIsbn } from './isbn';
 
+export interface TombstoneRecord {
+  isbn: string;
+  deletedAt: string;
+}
+
 interface LibrarianDbSchema extends DBSchema {
   books: {
     key: string;
@@ -11,10 +16,14 @@ interface LibrarianDbSchema extends DBSchema {
       'by-lookupStatus': string;
     };
   };
+  tombstones: {
+    key: string;
+    value: TombstoneRecord;
+  };
 }
 
 const DB_NAME = 'librarian-db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 
 let dbPromise: Promise<IDBPDatabase<LibrarianDbSchema>> | null = null;
 
@@ -26,6 +35,9 @@ function getDb(): Promise<IDBPDatabase<LibrarianDbSchema>> {
           const store = db.createObjectStore('books', { keyPath: 'isbn' });
           store.createIndex('by-scannedAt', 'scannedAt');
           store.createIndex('by-lookupStatus', 'lookupStatus');
+        }
+        if (!db.objectStoreNames.contains('tombstones')) {
+          db.createObjectStore('tombstones', { keyPath: 'isbn' });
         }
       },
     });
@@ -46,12 +58,50 @@ export async function getBook(isbn: string): Promise<BookRecord | undefined> {
 
 export async function putBook(book: BookRecord): Promise<void> {
   const db = await getDb();
-  await db.put('books', book);
+  const tx = db.transaction(['books', 'tombstones'], 'readwrite');
+  await tx.objectStore('books').put(book);
+  await tx.objectStore('tombstones').delete(book.isbn);
+  await tx.done;
 }
 
 export async function deleteBook(isbn: string): Promise<void> {
   const db = await getDb();
-  await db.delete('books', isbn);
+  const tx = db.transaction(['books', 'tombstones'], 'readwrite');
+  await tx.objectStore('books').delete(isbn);
+  await tx.objectStore('tombstones').put({ isbn, deletedAt: new Date().toISOString() });
+  await tx.done;
+}
+
+export async function getAllTombstones(): Promise<Record<string, string>> {
+  const db = await getDb();
+  const rows = await db.getAll('tombstones');
+  const map: Record<string, string> = {};
+  for (const row of rows) {
+    map[row.isbn] = row.deletedAt;
+  }
+  return map;
+}
+
+export async function applySyncedState(
+  books: BookRecord[],
+  deleted: Record<string, string>,
+): Promise<void> {
+  const db = await getDb();
+  const tx = db.transaction(['books', 'tombstones'], 'readwrite');
+  const bookStore = tx.objectStore('books');
+  const tombStore = tx.objectStore('tombstones');
+
+  await bookStore.clear();
+  for (const book of books) {
+    await bookStore.put(book);
+  }
+
+  await tombStore.clear();
+  for (const [isbn, deletedAt] of Object.entries(deleted)) {
+    await tombStore.put({ isbn, deletedAt });
+  }
+
+  await tx.done;
 }
 
 /**
@@ -62,7 +112,18 @@ export function mergeBookRecords(local: BookRecord | undefined, incoming: BookRe
 
   // Respect manual lock unless incoming is also a newer manual edit
   if (local.lookupStatus === 'manual' && incoming.lookupStatus !== 'manual') {
-    return local;
+    return {
+      ...local,
+      // Still adopt coverPath if background sync/Actions persisted the cover file
+      coverPath: local.coverPath || incoming.coverPath,
+    };
+  }
+  if (incoming.lookupStatus === 'manual' && local.lookupStatus !== 'manual') {
+    return {
+      ...incoming,
+      coverDataUrl: incoming.coverDataUrl || local.coverDataUrl,
+      coverPath: incoming.coverPath || local.coverPath,
+    };
   }
 
   const incomingIsNewer = incoming.updatedAt >= local.updatedAt;
@@ -86,13 +147,13 @@ export function mergeBookRecords(local: BookRecord | undefined, incoming: BookRe
 }
 
 export async function exportBooksJson(): Promise<string> {
-  const books = await getAllBooks();
-  // Sort deterministically by ISBN for clean git diffs in Phase 2/3
+  const [books, deleted] = await Promise.all([getAllBooks(), getAllTombstones()]);
   const sorted = [...books].sort((a, b) => a.isbn.localeCompare(b.isbn));
   const payload: BooksExportPayload = {
     version: 1,
     exportedAt: new Date().toISOString(),
     books: sorted,
+    ...(Object.keys(deleted).length > 0 ? { deleted } : {}),
   };
   return JSON.stringify(payload, null, 2);
 }
@@ -109,12 +170,15 @@ export async function importBooksJson(rawJson: string): Promise<{ added: number;
   let added = 0;
   let updated = 0;
 
-  const tx = db.transaction('books', 'readwrite');
+  const tx = db.transaction(['books', 'tombstones'], 'readwrite');
+  const bookStore = tx.objectStore('books');
+  const tombStore = tx.objectStore('tombstones');
+
   for (const raw of list) {
     const isbn = normalizeIsbn(raw.isbn ?? '');
     if (!isbn) continue;
 
-    const existing = await tx.store.get(isbn);
+    const existing = await bookStore.get(isbn);
     const now = new Date().toISOString();
     const sanitized: BookRecord = {
       isbn,
@@ -135,7 +199,8 @@ export async function importBooksJson(rawJson: string): Promise<{ added: number;
     };
 
     const merged = mergeBookRecords(existing, sanitized);
-    await tx.store.put(merged);
+    await bookStore.put(merged);
+    await tombStore.delete(isbn);
     if (existing) updated++;
     else added++;
   }

@@ -2,15 +2,19 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Barcode,
   BookMarked,
+  Cloud,
+  CloudOff,
   Download,
   Keyboard,
   Loader2,
   Plus,
+  RefreshCw,
   ScanLine,
   Search,
   Upload,
+  WifiOff,
 } from 'lucide-react';
-import type { BookRecord, ReadingStatus } from './types/book';
+import type { BookRecord, GitHubSyncConfig, ReadingStatus } from './types/book';
 import {
   deleteBook,
   exportBooksJson,
@@ -22,10 +26,14 @@ import {
 import { normalizeIsbn } from './lib/isbn';
 import { lookupBookByIsbn } from './lib/lookup';
 import { playScanFeedback } from './lib/sound';
+import { loadSyncConfig, saveSyncConfig, syncWithGitHub } from './lib/sync';
+import { parsePairingHash } from './lib/pairing';
+import { retryPendingLookups } from './lib/offlineQueue';
 import { useHidScanner } from './hooks/useHidScanner';
 import { ScannerModal } from './components/ScannerModal';
 import { BookCard } from './components/BookCard';
 import { BookFormModal } from './components/BookFormModal';
+import { SyncSettingsModal } from './components/SyncSettingsModal';
 
 type FilterMode = 'all' | ReadingStatus | 'pending';
 
@@ -47,16 +55,29 @@ export function App() {
   const [books, setBooks] = useState<BookRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [lookingUpIsbn, setLookingUpIsbn] = useState<string | null>(null);
+  const [isOnline, setIsOnline] = useState(() =>
+    typeof navigator === 'undefined' ? true : navigator.onLine,
+  );
 
+  // Sync state
+  const [syncConfig, setSyncConfig] = useState<GitHubSyncConfig | null>(() => loadSyncConfig());
+  const [syncSettingsOpen, setSyncSettingsOpen] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+  const [retryingPending, setRetryingPending] = useState(false);
+  const [pendingPairConfig, setPendingPairConfig] = useState<GitHubSyncConfig | null>(null);
+
+  // Scanner state
   const [scannerOpen, setScannerOpen] = useState(false);
   const [batchMode, setBatchMode] = useState(false);
   const [batchCount, setBatchCount] = useState(0);
   const [lastScannedLabel, setLastScannedLabel] = useState<string | null>(null);
 
+  // Form modal state
   const [editingBook, setEditingBook] = useState<BookRecord | null>(null);
   const [formOpen, setFormOpen] = useState(false);
   const [prefillIsbn, setPrefillIsbn] = useState<string | undefined>(undefined);
 
+  // Filter / search state
   const [quickIsbn, setQuickIsbn] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
   const [filter, setFilter] = useState<FilterMode>('all');
@@ -64,6 +85,8 @@ export function App() {
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const autoSyncTimerRef = useRef<number | null>(null);
+  const syncingRef = useRef(false);
 
   const showToast = useCallback(
     (
@@ -90,9 +113,108 @@ export function App() {
     setLoading(false);
   }, []);
 
+  const runSync = useCallback(
+    async (cfg: GitHubSyncConfig, silent = false) => {
+      if (syncingRef.current) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        if (!silent) showToast('warn', '目前處於離線狀態，恢復連線後將自動同步');
+        return;
+      }
+
+      syncingRef.current = true;
+      setSyncing(true);
+      try {
+        const result = await syncWithGitHub(cfg);
+        await reloadBooks();
+        if (!silent) {
+          const coverNote = result.coversSynced > 0 ? `，同步 ${result.coversSynced} 張封面` : '';
+          showToast(
+            'success',
+            `GitHub 同步完成（共 ${result.totalBooks} 本${coverNote}）`,
+          );
+        }
+      } catch (err) {
+        showToast('error', err instanceof Error ? err.message : 'GitHub 同步失敗');
+      } finally {
+        syncingRef.current = false;
+        setSyncing(false);
+      }
+    },
+    [reloadBooks, showToast],
+  );
+
+  const scheduleAutoSync = useCallback(
+    (cfg: GitHubSyncConfig | null) => {
+      if (!cfg?.autoSync) return;
+      if (autoSyncTimerRef.current) window.clearTimeout(autoSyncTimerRef.current);
+      autoSyncTimerRef.current = window.setTimeout(() => {
+        void runSync(cfg, true);
+      }, 2200);
+    },
+    [runSync],
+  );
+
+  const runOfflineQueueRetry = useCallback(
+    async (silent = false) => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      setRetryingPending(true);
+      try {
+        const { checked, resolved } = await retryPendingLookups();
+        if (checked > 0) {
+          await reloadBooks();
+          if (resolved > 0) {
+            showToast('success', `已自動補抓 ${resolved} 本待查書目`);
+            scheduleAutoSync(syncConfig);
+          } else if (!silent) {
+            showToast('info', `已重試 ${checked} 本待補件書目，公開 API 暫無新資料`);
+          }
+        }
+      } finally {
+        setRetryingPending(false);
+      }
+    },
+    [reloadBooks, scheduleAutoSync, showToast, syncConfig],
+  );
+
+  // Initial load + pairing URL detection
   useEffect(() => {
-    reloadBooks();
+    void reloadBooks();
+
+    const paired = parsePairingHash(window.location.hash);
+    if (paired) {
+      // Immediately scrub PAT from URL hash / history
+      window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`);
+      setPendingPairConfig(paired);
+    }
   }, [reloadBooks]);
+
+  // Startup auto-sync when configured
+  useEffect(() => {
+    if (!syncConfig?.autoSync) return;
+    void runSync(syncConfig, true);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Track online/offline transitions and auto-flush pending queue + sync on reconnect
+  useEffect(() => {
+    const handleOnline = () => {
+      setIsOnline(true);
+      showToast('info', '已恢復連線，正在補抓離線書目並同步…');
+      void runOfflineQueueRetry(true).then(() => {
+        if (syncConfig?.autoSync) void runSync(syncConfig, true);
+      });
+    };
+    const handleOffline = () => {
+      setIsOnline(false);
+      showToast('warn', '已進入離線模式：仍可掃碼記錄，恢復連線後自動補抓書名封面');
+    };
+
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, [runOfflineQueueRetry, runSync, showToast, syncConfig]);
 
   const handleIsbnDetected = useCallback(
     async (isbn: string, fromCamera = false) => {
@@ -129,11 +251,11 @@ export function App() {
         }
       }
 
-      // Immediately insert a placeholder record so batch scanning never drops a book
+      const offlineNow = typeof navigator !== 'undefined' && navigator.onLine === false;
       const now = new Date().toISOString();
       const placeholder: BookRecord = {
         isbn,
-        title: `查詢中… (${isbn})`,
+        title: offlineNow ? `離線待查 (${isbn})` : `查詢中… (${isbn})`,
         authors: [],
         source: 'manual',
         lookupStatus: 'pending',
@@ -145,11 +267,16 @@ export function App() {
       await putBook(placeholder);
       await reloadBooks();
 
+      if (offlineNow) {
+        setLastScannedLabel(`已離線暫存：${isbn}`);
+        showToast('info', `離線已暫存 ${isbn}，連網後會自動補抓書名與封面`);
+        return;
+      }
+
       setLookingUpIsbn(isbn);
       try {
         const meta = await lookupBookByIsbn(isbn);
         const latest = await getBook(isbn);
-        // Respect if the user already manually edited this book while lookup was in flight
         if (latest && latest.lookupStatus === 'manual') return;
 
         if (!meta.title) {
@@ -161,9 +288,10 @@ export function App() {
           };
           await putBook(fallback);
           await reloadBooks();
+          scheduleAutoSync(syncConfig);
           setLastScannedLabel(`查無資料：${isbn}`);
 
-          showToast('warn', `API 查無 ${isbn}，已先存為「待補件」`, {
+          showToast('warn', `API 查無 ${isbn}，已標記「待補件」`, {
             label: '立即補填',
             onClick: () => {
               setScannerOpen(false);
@@ -187,6 +315,7 @@ export function App() {
         };
         await putBook(resolved);
         await reloadBooks();
+        scheduleAutoSync(syncConfig);
         setLastScannedLabel(resolved.title);
 
         const suffix = resolved.coverUrl ? '' : '（缺封面，已標記待補件）';
@@ -195,12 +324,12 @@ export function App() {
         setLookingUpIsbn((curr) => (curr === isbn ? null : curr));
       }
     },
-    [batchMode, reloadBooks, showToast],
+    [batchMode, reloadBooks, scheduleAutoSync, showToast, syncConfig],
   );
 
   // Global USB / Bluetooth HID barcode scanner listener
   useHidScanner({
-    enabled: !formOpen,
+    enabled: !formOpen && !syncSettingsOpen && !pendingPairConfig,
     onDetect: (isbn) => {
       void handleIsbnDetected(isbn, false);
     },
@@ -230,6 +359,7 @@ export function App() {
     };
     await putBook(updated);
     await reloadBooks();
+    scheduleAutoSync(syncConfig);
   };
 
   const handleExport = async () => {
@@ -252,6 +382,7 @@ export function App() {
       const text = await file.text();
       const { added, updated } = await importBooksJson(text);
       await reloadBooks();
+      scheduleAutoSync(syncConfig);
       showToast('success', `匯入完成：新增 ${added} 本、合併更新 ${updated} 本`);
     } catch (err) {
       showToast('error', err instanceof Error ? err.message : '匯入失敗');
@@ -293,7 +424,15 @@ export function App() {
               <BookMarked className="h-5 w-5" />
             </div>
             <div>
-              <h1 className="text-base font-bold tracking-tight text-slate-50">Librarian</h1>
+              <div className="flex items-center gap-2">
+                <h1 className="text-base font-bold tracking-tight text-slate-50">Librarian</h1>
+                {!isOnline && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/20 px-2 py-0.5 text-[10px] font-medium text-amber-300">
+                    <WifiOff className="h-3 w-3" />
+                    離線
+                  </span>
+                )}
+              </div>
               <p className="text-[11px] text-slate-400">
                 共 {books.length} 本{pendingCount > 0 ? ` · ${pendingCount} 本待補件` : ''}
               </p>
@@ -304,31 +443,65 @@ export function App() {
             {/* HID Scanner Ready Pill */}
             <div
               title="直接用 USB 或藍牙條碼掃描槍掃描即可，無需點選輸入框"
-              className="hidden items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-950/40 px-2.5 py-1 text-[11px] text-emerald-300 md:inline-flex"
+              className="hidden items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-950/40 px-2.5 py-1 text-[11px] text-emerald-300 lg:inline-flex"
             >
               <Keyboard className="h-3.5 w-3.5" />
               掃碼槍待命中
             </div>
+
+            {/* GitHub Sync Button */}
+            {syncConfig ? (
+              <div className="flex items-center overflow-hidden rounded-xl border border-slate-800 bg-slate-900">
+                <button
+                  type="button"
+                  disabled={syncing || !isOnline}
+                  onClick={() => void runSync(syncConfig, false)}
+                  title={`立即同步 ${syncConfig.owner}/${syncConfig.repo}`}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-2 text-xs font-medium text-emerald-300 hover:bg-slate-800 disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} />
+                  <span className="hidden sm:inline">{syncing ? '同步中' : '同步'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSyncSettingsOpen(true)}
+                  title="GitHub 同步設定"
+                  className="border-l border-slate-800 px-2 py-2 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+                >
+                  <Cloud className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setSyncSettingsOpen(true)}
+                title="設定 GitHub 跨裝置同步"
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-800 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-300 hover:bg-slate-800"
+              >
+                <CloudOff className="h-3.5 w-3.5 text-slate-500" />
+                <span className="hidden sm:inline">雲端同步</span>
+              </button>
+            )}
 
             <button
               type="button"
               onClick={handleExport}
               disabled={books.length === 0}
               title="匯出 JSON"
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-800 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-300 hover:bg-slate-800 disabled:opacity-40"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-800 bg-slate-900 px-2.5 py-2 text-xs font-medium text-slate-300 hover:bg-slate-800 disabled:opacity-40"
             >
               <Download className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">匯出</span>
+              <span className="hidden md:inline">匯出</span>
             </button>
 
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
               title="匯入 JSON"
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-800 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-300 hover:bg-slate-800"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-800 bg-slate-900 px-2.5 py-2 text-xs font-medium text-slate-300 hover:bg-slate-800"
             >
               <Upload className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">匯入</span>
+              <span className="hidden md:inline">匯入</span>
             </button>
             <input
               ref={fileInputRef}
@@ -403,7 +576,7 @@ export function App() {
           </div>
         </div>
 
-        {/* Filter Pills + Live Lookup Indicator */}
+        {/* Filter Pills + Live Status Actions */}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap gap-1.5">
             {(
@@ -430,12 +603,26 @@ export function App() {
             ))}
           </div>
 
-          {lookingUpIsbn && (
-            <div className="inline-flex items-center gap-1.5 text-xs text-amber-300">
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              正在查詢 {lookingUpIsbn}…
-            </div>
-          )}
+          <div className="flex items-center gap-3">
+            {pendingCount > 0 && isOnline && (
+              <button
+                type="button"
+                disabled={retryingPending}
+                onClick={() => void runOfflineQueueRetry(false)}
+                className="inline-flex items-center gap-1.5 rounded-full border border-amber-400/30 bg-amber-400/10 px-3 py-1 text-xs text-amber-300 hover:bg-amber-400/20 disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3 w-3 ${retryingPending ? 'animate-spin' : ''}`} />
+                補抓待查書目
+              </button>
+            )}
+
+            {lookingUpIsbn && (
+              <div className="inline-flex items-center gap-1.5 text-xs text-amber-300">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                正在查詢 {lookingUpIsbn}…
+              </div>
+            )}
+          </div>
         </div>
 
         {/* Books Grid */}
@@ -513,11 +700,13 @@ export function App() {
         onSave={async (book) => {
           await putBook(book);
           await reloadBooks();
+          scheduleAutoSync(syncConfig);
           showToast('success', `已儲存《${book.title}》`);
         }}
         onDelete={async (isbn) => {
           await deleteBook(isbn);
           await reloadBooks();
+          scheduleAutoSync(syncConfig);
           showToast('info', '已刪除書籍');
         }}
         onRefetch={async (isbn) => {
@@ -534,6 +723,55 @@ export function App() {
           };
         }}
       />
+
+      <SyncSettingsModal
+        open={syncSettingsOpen}
+        config={syncConfig}
+        syncing={syncing}
+        onClose={() => setSyncSettingsOpen(false)}
+        onConfigChange={setSyncConfig}
+        onSyncNow={async (cfg) => {
+          await runSync(cfg, false);
+          setSyncSettingsOpen(false);
+        }}
+      />
+
+      {/* QR Pairing Confirmation Modal */}
+      {pendingPairConfig && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-sm rounded-2xl border border-amber-400/40 bg-slate-900 p-5 shadow-2xl">
+            <h2 className="text-base font-semibold text-slate-100">確認配對同步裝置？</h2>
+            <p className="mt-2 text-xs leading-relaxed text-slate-300">
+              偵測到配對連結，將綁定至 GitHub Repo：
+              <span className="mt-1 block rounded-lg bg-slate-950 px-2.5 py-1.5 font-mono text-amber-300">
+                {pendingPairConfig.owner}/{pendingPairConfig.repo} ({pendingPairConfig.branch})
+              </span>
+            </p>
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingPairConfig(null)}
+                className="rounded-xl bg-slate-800 px-3.5 py-2 text-xs text-slate-300 hover:bg-slate-700"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const cfg = pendingPairConfig;
+                  setPendingPairConfig(null);
+                  saveSyncConfig(cfg);
+                  setSyncConfig(cfg);
+                  void runSync(cfg, false);
+                }}
+                className="rounded-xl bg-amber-400 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-300"
+              >
+                確認並同步
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Toast */}
       {toast && (

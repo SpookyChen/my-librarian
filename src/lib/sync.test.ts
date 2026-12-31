@@ -1,0 +1,108 @@
+import { describe, expect, it } from 'vitest';
+import type { BookRecord } from '../types/book';
+import { base64ToUtf8, mergeLibraryStates, utf8ToBase64 } from './sync';
+import { buildPairingUrl, parsePairingHash } from './pairing';
+
+function makeBook(overrides: Partial<BookRecord> & { isbn: string }): BookRecord {
+  return {
+    title: 'Sample',
+    authors: [],
+    source: 'google',
+    lookupStatus: 'resolved',
+    status: 'unread',
+    tags: [],
+    scannedAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+    ...overrides,
+  };
+}
+
+describe('sync utilities', () => {
+  it('round-trips UTF-8 Traditional Chinese text through base64', () => {
+    const text = JSON.stringify({ title: '設計資料密集型應用', author: '馬丁・克萊普曼' });
+    expect(base64ToUtf8(utf8ToBase64(text))).toBe(text);
+  });
+
+  it('merges local and remote books while protecting manual lock and honoring tombstones', () => {
+    const localBooks = [
+      makeBook({
+        isbn: '9780132350884',
+        title: '人工修正書名',
+        lookupStatus: 'manual',
+        updatedAt: '2026-01-02T00:00:00.000Z',
+      }),
+      makeBook({
+        isbn: '9789864779284',
+        title: '待刪除的書',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      }),
+    ];
+
+    const remoteBooks = [
+      makeBook({
+        isbn: '9780132350884',
+        title: 'Actions 爬到的書名',
+        coverPath: 'covers/9780132350884.webp',
+        lookupStatus: 'resolved',
+        updatedAt: '2026-01-05T00:00:00.000Z',
+      }),
+      makeBook({
+        isbn: '9784873119045',
+        title: '日文新書',
+        updatedAt: '2026-01-03T00:00:00.000Z',
+      }),
+    ];
+
+    const remoteDeleted = {
+      '9789864779284': '2026-01-04T00:00:00.000Z',
+    };
+
+    const merged = mergeLibraryStates(localBooks, {}, remoteBooks, remoteDeleted);
+    expect(merged.books.map((b) => b.isbn)).toEqual(['9780132350884', '9784873119045']);
+    expect(merged.books[0].title).toBe('人工修正書名');
+    expect(merged.books[0].coverPath).toBe('covers/9780132350884.webp');
+    expect(merged.deleted['9789864779284']).toBe('2026-01-04T00:00:00.000Z');
+  });
+
+  it('allows re-scanning a previously deleted book when updatedAt is newer than tombstone', () => {
+    const localBooks = [
+      makeBook({
+        isbn: '9789864779284',
+        title: '重新掃入的書',
+        updatedAt: '2026-01-10T00:00:00.000Z',
+      }),
+    ];
+    const remoteDeleted = {
+      '9789864779284': '2026-01-04T00:00:00.000Z',
+    };
+
+    const merged = mergeLibraryStates(localBooks, {}, [], remoteDeleted);
+    expect(merged.books).toHaveLength(1);
+    expect(merged.books[0].title).toBe('重新掃入的書');
+    expect(merged.deleted['9789864779284']).toBeUndefined();
+  });
+
+  it('round-trips device pairing URL hash cleanly', () => {
+    const url = buildPairingUrl(
+      {
+        owner: 'SpookyChen',
+        repo: 'librarian-data',
+        branch: 'main',
+        filePath: 'books.json',
+        token: 'github_pat_test123',
+        autoSync: true,
+      },
+      'https://spookychen.github.io/my-librarian/',
+    );
+    const hash = new URL(url).hash;
+    const parsed = parsePairingHash(hash);
+    expect(parsed).toEqual({
+      owner: 'SpookyChen',
+      repo: 'librarian-data',
+      branch: 'main',
+      filePath: 'books.json',
+      token: 'github_pat_test123',
+      autoSync: true,
+    });
+  });
+});
