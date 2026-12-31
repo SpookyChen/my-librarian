@@ -10,12 +10,12 @@ export default defineConfig({
     tailwindcss(),
     VitePWA({
       registerType: 'autoUpdate',
-      includeAssets: ['icon.svg'],
+      includeAssets: ['apple-touch-icon.png', 'icon-192.png', 'icon-512.png', 'favicon-32.png', 'icon.svg'],
       manifest: {
         name: 'Librarian · 個人書本記錄器',
         short_name: 'Librarian',
         description: '掃描書籍條碼記錄書名與封面，支援離線與 GitHub 跨裝置同步',
-        theme_color: '#0f172a',
+        theme_color: '#020617',
         background_color: '#020617',
         display: 'standalone',
         orientation: 'portrait',
@@ -23,9 +23,15 @@ export default defineConfig({
         scope: './',
         icons: [
           {
-            src: 'icon.svg',
-            sizes: 'any',
-            type: 'image/svg+xml',
+            src: 'icon-192.png',
+            sizes: '192x192',
+            type: 'image/png',
+            purpose: 'any maskable',
+          },
+          {
+            src: 'icon-512.png',
+            sizes: '512x512',
+            type: 'image/png',
             purpose: 'any maskable',
           },
         ],
@@ -33,7 +39,7 @@ export default defineConfig({
       workbox: {
         skipWaiting: true,
         clientsClaim: true,
-        globPatterns: ['**/*.{js,css,html,svg,wasm}'],
+        globPatterns: ['**/*.{js,css,html,svg,png,wasm}'],
         runtimeCaching: [
           {
             // Cache ZXing WASM fetched by barcode-detector so offline camera scanning works
