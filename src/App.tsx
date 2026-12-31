@@ -3,6 +3,7 @@ import {
   Barcode,
   BookMarked,
   Cloud,
+  CloudDownload,
   CloudOff,
   Download,
   Keyboard,
@@ -26,7 +27,7 @@ import {
 import { normalizeIsbn } from './lib/isbn';
 import { lookupBookByIsbn } from './lib/lookup';
 import { playScanFeedback } from './lib/sound';
-import { loadSyncConfig, saveSyncConfig, syncWithGitHub } from './lib/sync';
+import { loadSyncConfig, pollEnrichmentResults, saveSyncConfig, syncWithGitHub } from './lib/sync';
 import { parsePairingHash } from './lib/pairing';
 import { retryPendingLookups } from './lib/offlineQueue';
 import { useHidScanner } from './hooks/useHidScanner';
@@ -63,6 +64,7 @@ export function App() {
   const [syncConfig, setSyncConfig] = useState<GitHubSyncConfig | null>(() => loadSyncConfig());
   const [syncSettingsOpen, setSyncSettingsOpen] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [cloudEnriching, setCloudEnriching] = useState(false);
   const [retryingPending, setRetryingPending] = useState(false);
   const [pendingPairConfig, setPendingPairConfig] = useState<GitHubSyncConfig | null>(null);
 
@@ -144,15 +146,93 @@ export function App() {
   );
 
   const scheduleAutoSync = useCallback(
-    (cfg: GitHubSyncConfig | null) => {
+    (cfg: GitHubSyncConfig | null, pendingIsbnsToPoll?: string[]) => {
       if (!cfg?.autoSync) return;
       if (autoSyncTimerRef.current) window.clearTimeout(autoSyncTimerRef.current);
       autoSyncTimerRef.current = window.setTimeout(() => {
-        void runSync(cfg, true);
+        void runSync(cfg, true).then(() => {
+          if (!pendingIsbnsToPoll?.length) return;
+          void pollEnrichmentResults(cfg, pendingIsbnsToPoll, {
+            intervalMs: 12000,
+            maxAttempts: 5,
+          })
+            .then(async ({ resolvedIsbns }) => {
+              await reloadBooks();
+              if (resolvedIsbns.length > 0) {
+                showToast('success', `已從博客來／誠品自動補齊 ${resolvedIsbns.length} 本書目與封面`);
+              }
+            })
+            .catch(() => {});
+        });
       }, 2200);
     },
-    [runSync],
+    [reloadBooks, runSync, showToast],
   );
+
+  const handleCloudEnrichBook = useCallback(
+    async (draft: BookRecord): Promise<BookRecord | null> => {
+      if (!syncConfig) {
+        showToast('warn', '請先設定 GitHub 雲端同步（librarian-data）才能自動查詢博客來／誠品');
+        setSyncSettingsOpen(true);
+        return null;
+      }
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        showToast('warn', '目前離線中，無法連線至雲端查詢博客來／誠品');
+        return null;
+      }
+
+      await putBook(draft);
+      await reloadBooks();
+      await syncWithGitHub(syncConfig);
+
+      const { timedOut } = await pollEnrichmentResults(syncConfig, [draft.isbn], {
+        intervalMs: 6000,
+        maxAttempts: 12,
+      });
+
+      await reloadBooks();
+      const latest = (await getBook(draft.isbn)) ?? draft;
+      if (timedOut && latest.lookupStatus === 'pending') {
+        showToast('info', 'GitHub Actions 仍在背景查詢博客來／誠品，稍後點「同步」即可拉回結果');
+      }
+      return latest;
+    },
+    [reloadBooks, showToast, syncConfig],
+  );
+
+  const handleCloudEnrichAllPending = useCallback(async () => {
+    if (!syncConfig) {
+      showToast('warn', '請先設定 GitHub 雲端同步（librarian-data）');
+      setSyncSettingsOpen(true);
+      return;
+    }
+    const targetIsbns = books
+      .filter((b) => b.lookupStatus === 'pending')
+      .map((b) => b.isbn);
+    if (targetIsbns.length === 0) return;
+
+    setCloudEnriching(true);
+    showToast('info', `已送出 ${targetIsbns.length} 本至 GitHub Actions 查詢誠品／博客來（約 25–45 秒）…`);
+    try {
+      await syncWithGitHub(syncConfig);
+      const { resolvedIsbns, timedOut } = await pollEnrichmentResults(syncConfig, targetIsbns, {
+        intervalMs: 6000,
+        maxAttempts: 12,
+      });
+      await reloadBooks();
+      if (resolvedIsbns.length > 0) {
+        showToast('success', `已從博客來／誠品補齊 ${resolvedIsbns.length} 本書目與封面`);
+      } else if (timedOut) {
+        showToast('info', '雲端仍在處理中，稍後按右上「同步」即可拉回結果');
+      } else {
+        showToast('warn', '部分冷門書未查到，已轉為「待 Agent」或可點開書本手動開博客來／誠品網頁');
+      }
+    } catch (err) {
+      showToast('error', err instanceof Error ? err.message : '雲端補件失敗');
+    } finally {
+      setCloudEnriching(false);
+    }
+  }, [books, reloadBooks, showToast, syncConfig]);
 
   const runOfflineQueueRetry = useCallback(
     async (silent = false) => {
@@ -288,17 +368,23 @@ export function App() {
           };
           await putBook(fallback);
           await reloadBooks();
-          scheduleAutoSync(syncConfig);
+          scheduleAutoSync(syncConfig, [isbn]);
           setLastScannedLabel(`查無資料：${isbn}`);
 
-          showToast('warn', `API 查無 ${isbn}，已標記「待補件」`, {
-            label: '立即補填',
-            onClick: () => {
-              setScannerOpen(false);
-              setEditingBook(fallback);
-              setFormOpen(true);
+          showToast(
+            'warn',
+            syncConfig
+              ? `公開 API 查無 ${isbn}，將自動透過 GitHub Actions 查博客來／誠品`
+              : `API 查無 ${isbn}，已標記「待補件」`,
+            {
+              label: '檢視／查書店',
+              onClick: () => {
+                setScannerOpen(false);
+                setEditingBook(fallback);
+                setFormOpen(true);
+              },
             },
-          });
+          );
           return;
         }
 
@@ -315,7 +401,10 @@ export function App() {
         };
         await putBook(resolved);
         await reloadBooks();
-        scheduleAutoSync(syncConfig);
+        scheduleAutoSync(
+          syncConfig,
+          resolved.lookupStatus === 'pending' ? [isbn] : undefined,
+        );
         setLastScannedLabel(resolved.title);
 
         const suffix = resolved.coverUrl ? '' : '（缺封面，已標記待補件）';
@@ -606,17 +695,33 @@ export function App() {
             ))}
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-2">
             {pendingCount > 0 && isOnline && (
-              <button
-                type="button"
-                disabled={retryingPending}
-                onClick={() => void runOfflineQueueRetry(false)}
-                className="inline-flex items-center gap-1.5 rounded-full border border-amber-400/30 bg-amber-400/10 px-3 py-1 text-xs text-amber-300 hover:bg-amber-400/20 disabled:opacity-50"
-              >
-                <RefreshCw className={`h-3 w-3 ${retryingPending ? 'animate-spin' : ''}`} />
-                補抓待查書目
-              </button>
+              <>
+                <button
+                  type="button"
+                  disabled={cloudEnriching || syncing}
+                  onClick={() => void handleCloudEnrichAllPending()}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-amber-400/40 bg-amber-400/15 px-3 py-1 text-xs font-medium text-amber-300 hover:bg-amber-400/25 disabled:opacity-50"
+                >
+                  {cloudEnriching ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <CloudDownload className="h-3 w-3" />
+                  )}
+                  {cloudEnriching ? '查詢博客來／誠品中…' : '查博客來／誠品'}
+                </button>
+
+                <button
+                  type="button"
+                  disabled={retryingPending}
+                  onClick={() => void runOfflineQueueRetry(false)}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-slate-700 bg-slate-900 px-3 py-1 text-xs text-slate-300 hover:bg-slate-800 disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3 w-3 ${retryingPending ? 'animate-spin' : ''}`} />
+                  重試 API
+                </button>
+              </>
             )}
 
             {lookingUpIsbn && (
@@ -696,6 +801,7 @@ export function App() {
         open={formOpen}
         initialBook={editingBook}
         prefillIsbn={prefillIsbn}
+        hasCloudSync={Boolean(syncConfig)}
         onClose={() => {
           setFormOpen(false);
           setEditingBook(null);
@@ -703,7 +809,7 @@ export function App() {
         onSave={async (book) => {
           await putBook(book);
           await reloadBooks();
-          scheduleAutoSync(syncConfig);
+          scheduleAutoSync(syncConfig, book.lookupStatus === 'pending' ? [book.isbn] : undefined);
           showToast('success', `已儲存《${book.title}》`);
         }}
         onDelete={async (isbn) => {
@@ -725,6 +831,7 @@ export function App() {
             lookupStatus: meta.lookupStatus,
           };
         }}
+        onCloudEnrich={handleCloudEnrichBook}
       />
 
       <SyncSettingsModal

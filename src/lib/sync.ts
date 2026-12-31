@@ -374,3 +374,60 @@ export async function syncWithGitHub(config: GitHubSyncConfig, attempt = 0): Pro
     syncedAt,
   };
 }
+
+/**
+ * Poll GitHub Data Repo until Phase 3 GitHub Actions (Eslite + Books.com.tw) enriches target ISBNs.
+ */
+export async function pollEnrichmentResults(
+  config: GitHubSyncConfig,
+  targetIsbns: string[],
+  options: {
+    intervalMs?: number;
+    maxAttempts?: number;
+    onProgress?: (attempt: number, maxAttempts: number) => void;
+    signal?: AbortSignal;
+  } = {},
+): Promise<{ resolvedIsbns: string[]; timedOut: boolean }> {
+  const { intervalMs = 6000, maxAttempts = 12, onProgress, signal } = options;
+  const remaining = new Set(targetIsbns);
+  const resolved = new Set<string>();
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    if (signal?.aborted) break;
+
+    await new Promise<void>((resolve) => {
+      const timer = window.setTimeout(resolve, intervalMs);
+      signal?.addEventListener(
+        'abort',
+        () => {
+          window.clearTimeout(timer);
+          resolve();
+        },
+        { once: true },
+      );
+    });
+
+    if (signal?.aborted) break;
+    onProgress?.(attempt, maxAttempts);
+
+    await syncWithGitHub(config);
+    const currentBooks = await getAllBooks();
+    const map = new Map(currentBooks.map((b) => [b.isbn, b]));
+
+    for (const isbn of [...remaining]) {
+      const book = map.get(isbn);
+      if (book && book.lookupStatus !== 'pending') {
+        remaining.delete(isbn);
+        if (book.lookupStatus === 'resolved') {
+          resolved.add(isbn);
+        }
+      }
+    }
+
+    if (remaining.size === 0) {
+      return { resolvedIsbns: [...resolved], timedOut: false };
+    }
+  }
+
+  return { resolvedIsbns: [...resolved], timedOut: remaining.size > 0 };
+}
