@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import QRCode from 'qrcode';
 import {
   CheckCircle2,
+  ClipboardPaste,
   Cloud,
   Copy,
   ExternalLink,
@@ -10,6 +11,7 @@ import {
   Loader2,
   QrCode,
   RefreshCw,
+  ScanLine,
   Trash2,
   X,
   Zap,
@@ -27,7 +29,7 @@ import {
   saveWorkerConfig,
   testWorkerConnection,
 } from '../lib/workerConfig';
-import { buildPairingUrl } from '../lib/pairing';
+import { buildPairingUrl, parsePairingBundle, type PairingBundle } from '../lib/pairing';
 
 interface SyncSettingsModalProps {
   open: boolean;
@@ -38,6 +40,8 @@ interface SyncSettingsModalProps {
   onConfigChange: (config: GitHubSyncConfig | null) => void;
   onWorkerConfigChange: (config: WorkerConfig | null) => void;
   onSyncNow: (config: GitHubSyncConfig) => Promise<void>;
+  onOpenPairScanner: () => void;
+  onImportPairBundle: (bundle: PairingBundle) => void;
 }
 
 export function SyncSettingsModal({
@@ -49,6 +53,8 @@ export function SyncSettingsModal({
   onConfigChange,
   onWorkerConfigChange,
   onSyncNow,
+  onOpenPairScanner,
+  onImportPairBundle,
 }: SyncSettingsModalProps) {
   const [owner, setOwner] = useState('');
   const [repo, setRepo] = useState(DEFAULT_SYNC_CONFIG.repo);
@@ -72,6 +78,9 @@ export function SyncSettingsModal({
   const [showQr, setShowQr] = useState(false);
   const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
   const [copiedLink, setCopiedLink] = useState(false);
+  const [showPastePair, setShowPastePair] = useState(false);
+  const [pairInput, setPairInput] = useState('');
+  const [pairError, setPairError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -93,6 +102,9 @@ export function SyncSettingsModal({
     setShowQr(false);
     setQrDataUrl(null);
     setCopiedLink(false);
+    setShowPastePair(false);
+    setPairInput('');
+    setPairError(null);
   }, [open, config, workerConfig]);
 
   const draftSync: GitHubSyncConfig = {
@@ -202,6 +214,18 @@ export function SyncSettingsModal({
     onConfigChange(null);
   };
 
+  const handleApplyPairInput = () => {
+    const bundle = parsePairingBundle(pairInput);
+    if (!bundle) {
+      setPairError('配對連結或配對碼無效，請確認完整貼上 #pair=... 連結。');
+      return;
+    }
+    setPairError(null);
+    setPairInput('');
+    setShowPastePair(false);
+    onImportPairBundle(bundle);
+  };
+
   return (
     <div className="fixed inset-0 z-50 flex items-end justify-center bg-slate-950/80 p-0 backdrop-blur-sm sm:items-center sm:p-4">
       <div className="flex max-h-[90dvh] w-full max-w-lg flex-col overflow-hidden rounded-t-2xl border border-slate-800 bg-slate-900 shadow-2xl sm:rounded-2xl">
@@ -221,6 +245,63 @@ export function SyncSettingsModal({
         </div>
 
         <form onSubmit={handleSave} className="flex-1 space-y-5 overflow-y-auto p-5">
+          {/* Quick Receive Pairing: Scan QR or Paste Link (essential for iOS Home Screen PWA) */}
+          <section className="space-y-2.5 rounded-xl border border-emerald-500/30 bg-emerald-950/20 p-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-300">
+                <QrCode className="h-4 w-4" />
+                從已設定裝置快速匯入（配對）
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={onOpenPairScanner}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-400 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-300"
+                >
+                  <ScanLine className="h-3.5 w-3.5" />
+                  掃描配對 QR
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowPastePair((v) => !v);
+                    setPairError(null);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
+                >
+                  <ClipboardPaste className="h-3.5 w-3.5" />
+                  貼上連結
+                </button>
+              </div>
+            </div>
+
+            {showPastePair && (
+              <div className="space-y-2 border-t border-emerald-500/20 pt-2.5">
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={pairInput}
+                    onChange={(e) => {
+                      setPairInput(e.target.value);
+                      setPairError(null);
+                    }}
+                    placeholder="貼上配對連結（https://.../#pair=...）或配對碼"
+                    className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-base text-slate-100 placeholder:text-slate-500 focus:border-emerald-400 focus:outline-none sm:text-xs"
+                  />
+                  <button
+                    type="button"
+                    disabled={!pairInput.trim()}
+                    onClick={handleApplyPairInput}
+                    className="shrink-0 rounded-lg bg-emerald-400 px-3 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-300 disabled:opacity-40"
+                  >
+                    匯入
+                  </button>
+                </div>
+                {pairError && <p className="text-[11px] text-rose-300">{pairError}</p>}
+              </div>
+            )}
+          </section>
+
           {/* Section 1: Cloudflare Worker Instant Lookup */}
           <section className="space-y-3 rounded-xl border border-amber-400/25 bg-slate-950/60 p-3.5">
             <div className="flex items-center justify-between">
@@ -427,7 +508,8 @@ export function SyncSettingsModal({
                     />
                   )}
                   <p className="text-center text-[11px] text-amber-300/90">
-                    QR Code 內含你的設定與金鑰，僅供自己另一台裝置掃描，切勿截圖分享。
+                    在另一台裝置開啟「雲端同步 → 掃描配對 QR」即可匯入（iPhone 主畫面 PWA 請用 App
+                    內掃碼，勿用系統相機）。QR 含金鑰，切勿分享給他人。
                   </p>
                   <button
                     type="button"

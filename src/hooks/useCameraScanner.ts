@@ -40,7 +40,9 @@ function ensureZxingWasmReady(): Promise<unknown> {
   return zxingPreparedPromise;
 }
 
-export async function createEan13Detector(): Promise<{
+async function createDetectorForFormat(
+  format: 'ean_13' | 'qr_code',
+): Promise<{
   detector: DetectorInstance;
   engineLabel: string;
 }> {
@@ -56,9 +58,9 @@ export async function createEan13Detector(): Promise<{
   if (NativeDetector && typeof NativeDetector.getSupportedFormats === 'function') {
     try {
       const supported = await NativeDetector.getSupportedFormats();
-      if (supported.includes('ean_13')) {
+      if (supported.includes(format)) {
         return {
-          detector: new NativeDetector({ formats: ['ean_13'] }),
+          detector: new NativeDetector({ formats: [format] }),
           engineLabel: '原生引擎',
         };
       }
@@ -69,9 +71,56 @@ export async function createEan13Detector(): Promise<{
 
   await ensureZxingWasmReady();
   return {
-    detector: new PonyfillBarcodeDetector({ formats: ['ean_13'] }),
+    detector: new PonyfillBarcodeDetector({ formats: [format] }),
     engineLabel: 'WASM 引擎',
   };
+}
+
+export async function createEan13Detector(): Promise<{
+  detector: DetectorInstance;
+  engineLabel: string;
+}> {
+  return createDetectorForFormat('ean_13');
+}
+
+export async function createQrDetector(): Promise<{
+  detector: DetectorInstance;
+  engineLabel: string;
+}> {
+  return createDetectorForFormat('qr_code');
+}
+
+/**
+ * Decode a QR code payload from a still photo or screenshot image.
+ */
+export async function detectQrFromImageFile(file: Blob): Promise<string | null> {
+  const { detector } = await createQrDetector();
+  const bitmap = await createImageBitmap(file);
+  try {
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return null;
+
+    const maxDim = Math.max(bitmap.width, bitmap.height);
+    const scales = maxDim > 1400 ? [1400 / maxDim, 1] : [1];
+
+    for (const scale of scales) {
+      const w = Math.max(1, Math.round(bitmap.width * scale));
+      const h = Math.max(1, Math.round(bitmap.height * scale));
+      canvas.width = w;
+      canvas.height = h;
+      ctx.drawImage(bitmap, 0, 0, w, h);
+      const imageData = ctx.getImageData(0, 0, w, h);
+      const results = await detector.detect(imageData);
+      for (const item of results) {
+        const value = item.rawValue?.trim();
+        if (value) return value;
+      }
+    }
+    return null;
+  } finally {
+    bitmap.close();
+  }
 }
 
 /**
@@ -334,4 +383,154 @@ export function useCameraScanner({ active, onDetect }: UseCameraScannerOptions):
     torchOn,
     toggleTorch,
   };
+}
+
+interface UseQrScannerOptions {
+  active: boolean;
+  onDetect: (rawValue: string) => void;
+}
+
+export function useQrScanner({ active, onDetect }: UseQrScannerOptions): {
+  videoRef: React.RefObject<HTMLVideoElement | null>;
+  status: 'idle' | 'starting' | 'scanning' | 'error';
+  errorMessage: string | null;
+  engineLabel: string | null;
+} {
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const onDetectRef = useRef(onDetect);
+  onDetectRef.current = onDetect;
+
+  const [status, setStatus] = useState<'idle' | 'starting' | 'scanning' | 'error'>('idle');
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [engineLabel, setEngineLabel] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!active) {
+      setStatus('idle');
+      setErrorMessage(null);
+      setEngineLabel(null);
+      return;
+    }
+
+    let cancelled = false;
+    let stream: MediaStream | null = null;
+    let timerId: number | null = null;
+    let lastRaw = '';
+    let lastAt = 0;
+
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+
+    async function start() {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        setStatus('error');
+        setErrorMessage('此瀏覽器不支援相機存取，請改用下方「拍照／選圖辨識」或貼上配對連結。');
+        return;
+      }
+
+      setStatus('starting');
+      setErrorMessage(null);
+
+      try {
+        const [{ detector, engineLabel: label }, mediaStream] = await Promise.all([
+          createQrDetector(),
+          navigator.mediaDevices.getUserMedia({
+            video: {
+              facingMode: { ideal: 'environment' },
+              width: { ideal: 1280 },
+              height: { ideal: 1280 },
+            },
+            audio: false,
+          }),
+        ]);
+
+        stream = mediaStream;
+        if (cancelled) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+
+        setEngineLabel(label);
+
+        const video = videoRef.current;
+        if (!video) return;
+
+        video.setAttribute('playsinline', 'true');
+        video.setAttribute('webkit-playsinline', 'true');
+        video.srcObject = stream;
+        await video.play();
+
+        if (cancelled) return;
+        setStatus('scanning');
+
+        const tick = async () => {
+          if (cancelled) return;
+
+          if (ctx && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && video.videoWidth > 0) {
+            try {
+              const vw = video.videoWidth;
+              const vh = video.videoHeight;
+              const scale = Math.max(vw, vh) > MAX_DECODE_WIDTH ? MAX_DECODE_WIDTH / Math.max(vw, vh) : 1;
+              const dw = Math.max(1, Math.round(vw * scale));
+              const dh = Math.max(1, Math.round(vh * scale));
+
+              if (canvas.width !== dw || canvas.height !== dh) {
+                canvas.width = dw;
+                canvas.height = dh;
+              }
+
+              ctx.drawImage(video, 0, 0, dw, dh);
+              const imageData = ctx.getImageData(0, 0, dw, dh);
+              const results = await detector.detect(imageData);
+              const now = performance.now();
+
+              for (const item of results) {
+                const raw = item.rawValue?.trim();
+                if (!raw) continue;
+                if (raw === lastRaw && now - lastAt < DUPLICATE_COOLDOWN_MS) continue;
+                lastRaw = raw;
+                lastAt = now;
+                onDetectRef.current(raw);
+                break;
+              }
+            } catch (err) {
+              if (err instanceof Error && /wasm|fetch|network/i.test(err.message)) {
+                setStatus('error');
+                setErrorMessage(`QR 引擎載入失敗：${err.message}`);
+                return;
+              }
+            }
+          }
+
+          if (!cancelled) {
+            timerId = window.setTimeout(tick, 180);
+          }
+        };
+
+        timerId = window.setTimeout(tick, 180);
+      } catch (err) {
+        if (cancelled) return;
+        setStatus('error');
+        const message =
+          err instanceof DOMException && err.name === 'NotAllowedError'
+            ? '相機權限被拒絕，請在 Safari / iOS 設定開啟相機權限，或改用「選圖辨識」。'
+            : err instanceof Error
+              ? `無法啟動相機：${err.message}`
+              : '無法開啟相機，請改用「選圖辨識」或貼上配對連結。';
+        setErrorMessage(message);
+      }
+    }
+
+    void start();
+
+    return () => {
+      cancelled = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+      if (stream) {
+        stream.getTracks().forEach((t) => t.stop());
+      }
+    };
+  }, [active]);
+
+  return { videoRef, status, errorMessage, engineLabel };
 }

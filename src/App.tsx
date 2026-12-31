@@ -54,6 +54,7 @@ import {
 import { useHidScanner } from './hooks/useHidScanner';
 import { usePageCovers } from './hooks/usePageCovers';
 import { ScannerModal } from './components/ScannerModal';
+import { QrPairScannerModal } from './components/QrPairScannerModal';
 import { BookCard } from './components/BookCard';
 import { BookCompactRow } from './components/BookCompactRow';
 import { PaginationBar } from './components/PaginationBar';
@@ -138,6 +139,7 @@ export function App() {
   const [cloudEnriching, setCloudEnriching] = useState(false);
   const [retryingPending, setRetryingPending] = useState(false);
   const [pendingPairBundle, setPendingPairBundle] = useState<PairingBundle | null>(null);
+  const [pairScannerOpen, setPairScannerOpen] = useState(false);
 
   // Scanner state
   const [scannerOpen, setScannerOpen] = useState(false);
@@ -590,7 +592,7 @@ export function App() {
 
   // Global USB / Bluetooth HID barcode scanner listener
   useHidScanner({
-    enabled: !formOpen && !syncSettingsOpen && !pendingPairBundle,
+    enabled: !formOpen && !syncSettingsOpen && !pendingPairBundle && !pairScannerOpen,
     onDetect: (isbn) => {
       void handleIsbnDetected(isbn, false);
     },
@@ -1210,6 +1212,26 @@ export function App() {
         onSyncNow={async (cfg) => {
           await runSync(cfg, false);
           setSyncSettingsOpen(false);
+        }}
+        onOpenPairScanner={() => {
+          setSyncSettingsOpen(false);
+          setPairScannerOpen(true);
+        }}
+        onImportPairBundle={(bundle) => {
+          setSyncSettingsOpen(false);
+          setPendingPairBundle(bundle);
+        }}
+      />
+
+      <QrPairScannerModal
+        open={pairScannerOpen}
+        onClose={() => {
+          setPairScannerOpen(false);
+          setSyncSettingsOpen(true);
+        }}
+        onPaired={(bundle) => {
+          setPairScannerOpen(false);
+          setPendingPairBundle(bundle);
         }}
       />
 

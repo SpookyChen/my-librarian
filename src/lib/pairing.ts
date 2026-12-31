@@ -44,12 +44,41 @@ export function buildPairingUrl(
 }
 
 /**
- * Parse pairing bundle (GitHub sync + optional Cloudflare Worker) from URL hash if present.
+ * Extract base64url payload from a full pairing URL, `#pair=...` hash, or raw payload string.
  */
-export function parsePairingBundle(hash: string): PairingBundle | null {
-  if (!hash.startsWith(PAIR_HASH_PREFIX)) return null;
+function extractPairingPayload(input: string): string | null {
+  const trimmed = input.trim();
+  if (!trimmed) return null;
+
+  const hashIdx = trimmed.indexOf(PAIR_HASH_PREFIX);
+  if (hashIdx !== -1) {
+    const rest = trimmed.slice(hashIdx + PAIR_HASH_PREFIX.length);
+    // Stop at whitespace if user pasted extra text around the URL
+    return rest.split(/\s/)[0] || null;
+  }
+
+  if (trimmed.startsWith('pair=')) {
+    return trimmed.slice('pair='.length).split(/\s/)[0] || null;
+  }
+
+  // Raw base64url string pasted directly
+  if (/^[A-Za-z0-9_-]{16,}$/.test(trimmed)) {
+    return trimmed;
+  }
+
+  return null;
+}
+
+/**
+ * Parse pairing bundle (GitHub sync + optional Cloudflare Worker) from:
+ * - full URL (`https://.../#pair=...`)
+ * - URL hash (`#pair=...`)
+ * - raw base64url payload
+ */
+export function parsePairingBundle(input: string): PairingBundle | null {
+  const raw = extractPairingPayload(input);
+  if (!raw) return null;
   try {
-    const raw = hash.slice(PAIR_HASH_PREFIX.length);
     const json = base64ToUtf8(fromBase64Url(raw));
     const parsed = JSON.parse(json) as {
       o?: string;
