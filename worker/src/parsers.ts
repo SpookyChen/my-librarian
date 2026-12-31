@@ -13,6 +13,7 @@ export const ALLOWED_COVER_HOSTS = new Set([
   'im2.book.com.tw',
   'www.books.com.tw',
   's.eslite.com',
+  'assets.kingstone.com.tw',
   'cdn.kingstone.com.tw',
   'books.google.com',
   'covers.openlibrary.org',
@@ -153,19 +154,28 @@ export function parseBooksComProductHtml(html: string): {
 }
 
 export function parseKingstoneSearchHtml(html: string): Omit<WorkerBookMetadata, 'isbn'> | null {
+  // Reject "no results" pages so we never pick up the "熱銷榜" fallback recommendations
+  if (html.includes('searchresultnofield resultno') || html.includes('找不到與')) {
+    return null;
+  }
+
+  // Scope parsing strictly to the first actual search result card
+  const cardMatch = html.match(/<li[^>]*class="[^"]*displayunit[^"]*"[^>]*>([\s\S]*?)<\/li>/i);
+  const scope = cardMatch?.[1] ?? html;
+
   const titleRaw =
-    html.match(/class="pdnamebox"[^>]*>[\s\S]*?<a[^>]*>([^<]+)</i)?.[1] ??
-    html.match(/data-name="([^"]+)"/i)?.[1];
+    scope.match(/class="pdnamebox"[^>]*>[\s\S]*?<a[^>]*>([^<]+)</i)?.[1] ??
+    scope.match(/data-name="([^"]+)"/i)?.[1];
   if (!titleRaw) return null;
 
   const title = decodeHtmlEntities(titleRaw)
     .replace(/^【電子書】\s*/, '')
     .trim();
 
-  const imgMatch = html.match(
-    /(https?:\/\/cdn\.kingstone\.com\.tw\/book\/images\/product\/[^"'\s]+)/i,
+  const imgMatch = scope.match(
+    /(https?:\/\/(?:assets|cdn)\.kingstone\.com\.tw\/(?:prodassets|book\/images\/product)\/[^"'\s)]+)/i,
   );
-  const authorBlock = html
+  const authorBlock = scope
     .match(/class="author"[^>]*>([\s\S]*?)<\/div>/i)?.[1]
     ?.replace(/<[^>]+>/g, ' ')
     .replace(/&nbsp;/g, ' ')
@@ -179,7 +189,7 @@ export function parseKingstoneSearchHtml(html: string): Omit<WorkerBookMetadata,
     title,
     authors: authorMatch?.[1] ? [authorMatch[1].trim()] : [],
     publisher: pubMatch?.[1]?.trim(),
-    coverUrl: imgMatch?.[1],
+    coverUrl: imgMatch?.[1] ? decodeHtmlEntities(imgMatch[1]) : undefined,
     source: 'kingstone',
   };
 }

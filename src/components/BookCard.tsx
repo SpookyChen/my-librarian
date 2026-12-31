@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { BookOpen, Clock, Sparkles } from 'lucide-react';
 import type { BookRecord, ReadingStatus } from '../types/book';
 import { getDisplayCover } from '../lib/cover';
@@ -27,7 +27,13 @@ const STATUS_META: Record<ReadingStatus, { label: string; className: string }> =
 
 export function BookCard({ book, onSelect, onCycleStatus }: BookCardProps) {
   const [imgFailed, setImgFailed] = useState(false);
-  const coverSrc = !imgFailed ? getDisplayCover(book) : undefined;
+  const rawCoverSrc = getDisplayCover(book);
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [rawCoverSrc]);
+
+  const coverSrc = !imgFailed ? rawCoverSrc : undefined;
   const statusMeta = STATUS_META[book.status];
 
   return (

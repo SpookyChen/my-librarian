@@ -11,6 +11,7 @@ describe('worker parsers & security', () => {
   it('enforces strict cover host allowlist (blocks SSRF / arbitrary URLs)', () => {
     expect(isAllowedCoverUrl('https://im1.book.com.tw/image/getImage?i=test')).toBe(true);
     expect(isAllowedCoverUrl('https://s.eslite.com/upload/book.jpg')).toBe(true);
+    expect(isAllowedCoverUrl('https://assets.kingstone.com.tw/prodassets/abc.jpg')).toBe(true);
     expect(isAllowedCoverUrl('https://cdn.kingstone.com.tw/book/images/product/1.jpg')).toBe(true);
     expect(isAllowedCoverUrl('https://evil.example.com/phish.jpg')).toBe(false);
     expect(isAllowedCoverUrl('http://127.0.0.1:8080/secret')).toBe(false);
@@ -46,12 +47,25 @@ describe('worker parsers & security', () => {
     expect(books?.coverUrl).toContain('0010633653.jpg');
 
     const ks = parseKingstoneSearchHtml(`
-      <div class="pdnamebox"><a href="#">【電子書】青瓷</a></div>
-      <div class="author">有吉佐和子 &nbsp;著 圓神 &nbsp;出版</div>
+      <li class="displayunit search-product">
+        <img src="https://assets.kingstone.com.tw/prodassets/55562_2d247c0ecd2347772f9e1f42b4de02m.jpg" />
+        <h3 class="pdnamebox"><a href="#">【電子書】沒人會回來救我們</a></h3>
+        <div class="author">蒲芮米．穆罕莫德 &nbsp;著 獨步 &nbsp;出版</div>
+      </li>
     `);
-    expect(ks?.title).toBe('青瓷');
-    expect(ks?.authors).toEqual(['有吉佐和子']);
-    expect(ks?.publisher).toBe('圓神');
+    expect(ks?.title).toBe('沒人會回來救我們');
+    expect(ks?.authors).toEqual(['蒲芮米．穆罕莫德']);
+    expect(ks?.publisher).toBe('獨步');
+    expect(ks?.coverUrl).toBe(
+      'https://assets.kingstone.com.tw/prodassets/55562_2d247c0ecd2347772f9e1f42b4de02m.jpg',
+    );
+
+    // Must ignore "no results" pages with bestseller cards
+    const ksEmpty = parseKingstoneSearchHtml(`
+      <section class="searchresultnofield resultno">找不到與<b>9789573273790</b>有關的結果</section>
+      <h3 class="pdnamebox"><a href="#">區判：品味與美學的知識漫畫</a></h3>
+    `);
+    expect(ksEmpty).toBeNull();
   });
 
   it('handles CORS preflight and API_KEY protection', async () => {

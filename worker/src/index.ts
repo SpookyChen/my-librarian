@@ -233,6 +233,58 @@ async function queryOpenLibrary(isbn: string): Promise<ProviderPartial | null> {
   }
 }
 
+function refererForUrl(targetUrl: string): string | undefined {
+  const host = new URL(targetUrl).hostname.toLowerCase();
+  if (host.includes('book.com.tw') || host.includes('books.com.tw')) {
+    return 'https://www.books.com.tw/';
+  }
+  if (host.includes('eslite.com')) {
+    return 'https://www.eslite.com/';
+  }
+  if (host.includes('kingstone.com.tw')) {
+    return 'https://www.kingstone.com.tw/';
+  }
+  return undefined;
+}
+
+/**
+ * Pick the first cover URL that actually returns HTTP 200 image/* from the edge.
+ * Avoids returning broken 403 s.eslite.com vendor URLs when a working Kingstone / Books.com.tw cover exists.
+ */
+async function pickWorkingCoverUrl(candidates: string[]): Promise<string | undefined> {
+  const unique = [...new Set(candidates.filter((u) => isAllowedCoverUrl(u)))];
+  // Prioritize hosts that reliably serve covers from edge without hotlink 403s
+  const rank = (u: string): number => {
+    if (u.includes('book.com.tw')) return 0;
+    if (u.includes('kingstone.com.tw')) return 1;
+    if (u.includes('cover.openbd.jp')) return 2;
+    if (u.includes('books.google.com')) return 3;
+    if (u.includes('openlibrary.org')) return 4;
+    if (u.includes('s.eslite.com')) return 5;
+    return 6;
+  };
+  unique.sort((a, b) => rank(a) - rank(b));
+
+  for (const url of unique) {
+    const referer = refererForUrl(url);
+    const res = await fetchWithTimeout(url, {
+      method: 'GET',
+      headers: {
+        ...BROWSER_HEADERS,
+        Accept: 'image/avif,image/webp,image/*,*/*;q=0.8',
+        ...(referer ? { Referer: referer } : {}),
+      },
+    });
+    if (!res?.ok) continue;
+    const ct = res.headers.get('content-type') || '';
+    if (!ct.startsWith('image/')) continue;
+    // Cancel body stream immediately once headers confirm valid image
+    res.body?.cancel().catch(() => {});
+    return url;
+  }
+  return undefined;
+}
+
 async function handleLookup(isbn: string, workerOrigin: string, env: Env): Promise<Response> {
   if (!/^97[89]\d{10}$/.test(isbn)) {
     return jsonResponse({ error: 'Invalid ISBN-13' }, env, 400);
@@ -248,29 +300,34 @@ async function handleLookup(isbn: string, workerOrigin: string, env: Env): Promi
       : [queryGoogleBooks, queryOpenLibrary, queryEslite, queryBooksCom];
 
   let merged: ProviderPartial | null = null;
+  const coverCandidates: string[] = [];
 
   for (const query of providers) {
     const res = await query(isbn);
     if (!res) continue;
 
+    if (res.coverUrl) {
+      coverCandidates.push(res.coverUrl);
+    }
+
     if (merged === null) {
       merged = res;
     } else {
       const current: ProviderPartial = merged;
-      const preferBooksCover = Boolean(
-        res.coverUrl?.includes('book.com.tw') && current.coverUrl?.includes('s.eslite.com'),
-      );
       merged = {
         ...current,
         title: current.title || res.title,
         authors: current.authors.length > 0 ? current.authors : res.authors,
         publisher: current.publisher || res.publisher,
         publishedDate: current.publishedDate || res.publishedDate,
-        coverUrl: preferBooksCover ? res.coverUrl : current.coverUrl || res.coverUrl,
+        coverUrl: current.coverUrl || res.coverUrl,
       };
     }
 
-    const hasReliableCover = Boolean(merged.coverUrl && !merged.coverUrl.includes('s.eslite.com'));
+    // Stop early only once we have title, authors, AND at least one non-eslite reliable cover candidate
+    const hasReliableCover = coverCandidates.some(
+      (u) => !u.includes('s.eslite.com') && isAllowedCoverUrl(u),
+    );
     if (merged.title && merged.authors.length > 0 && hasReliableCover) {
       break;
     }
@@ -282,8 +339,13 @@ async function handleLookup(isbn: string, workerOrigin: string, env: Env): Promi
     });
   }
 
+  // Verify cover candidates so broken 403 URLs are skipped automatically
+  const verifiedRawCover =
+    (await pickWorkingCoverUrl(coverCandidates)) ??
+    (await pickWorkingCoverUrl([`https://covers.openlibrary.org/b/isbn/${isbn}-L.jpg?default=false`]));
+
   // Proxy bookstore cover URLs through /cover so Referer / hotlink rules never break <img>
-  let coverUrl = merged.coverUrl;
+  let coverUrl = verifiedRawCover;
   if (coverUrl && needsCoverProxy(coverUrl)) {
     const keyParam = env.API_KEY ? `&key=${encodeURIComponent(env.API_KEY)}` : '';
     coverUrl = `${workerOrigin}/cover?url=${encodeURIComponent(coverUrl)}${keyParam}`;
@@ -298,7 +360,7 @@ async function handleLookup(isbn: string, workerOrigin: string, env: Env): Promi
       publisher: merged.publisher,
       publishedDate: merged.publishedDate,
       coverUrl,
-      rawCoverUrl: merged.coverUrl,
+      rawCoverUrl: verifiedRawCover,
       source: merged.source,
     },
     env,
@@ -312,18 +374,12 @@ async function handleCoverProxy(targetUrl: string, env: Env): Promise<Response> 
     return jsonResponse({ error: 'Cover host not allowed' }, env, 403);
   }
 
-  const host = new URL(targetUrl).hostname.toLowerCase();
-  const referer = host.includes('book.com.tw') || host.includes('books.com.tw')
-    ? 'https://www.books.com.tw/'
-    : host.includes('eslite.com')
-      ? 'https://www.eslite.com/'
-      : host.includes('kingstone.com.tw')
-        ? 'https://www.kingstone.com.tw/'
-        : undefined;
+  const referer = refererForUrl(targetUrl);
 
   const upstream = await fetchWithTimeout(targetUrl, {
     headers: {
       ...BROWSER_HEADERS,
+      Accept: 'image/avif,image/webp,image/*,*/*;q=0.8',
       ...(referer ? { Referer: referer } : {}),
     },
   });
