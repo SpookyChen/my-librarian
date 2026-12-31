@@ -1,4 +1,5 @@
 import {
+  expandCoverCandidates,
   isAllowedCoverUrl,
   needsCoverProxy,
   parseBooksComProductHtml,
@@ -6,6 +7,7 @@ import {
   parseEsliteResponse,
   parseKingstoneSearchHtml,
   parseTaazeSearchHtml,
+  sniffImageContentType,
   type WorkerBookMetadata,
 } from './parsers';
 
@@ -262,40 +264,64 @@ function refererForUrl(targetUrl: string): string | undefined {
 }
 
 /**
- * Pick the first cover URL that actually returns HTTP 200 image/* from the edge.
- * Avoids returning broken 403 s.eslite.com vendor URLs when a working Kingstone / Books.com.tw / TAAZE cover exists.
+ * Verify that a single cover URL actually returns HTTP 200 with valid image magic bytes
+ * (handles S3 buckets like Kingstone that serve valid JPEGs with application/octet-stream).
  */
-async function pickWorkingCoverUrl(candidates: string[]): Promise<string | undefined> {
-  const unique = [...new Set(candidates.filter((u) => isAllowedCoverUrl(u)))];
-  // Prioritize hosts that reliably serve covers from edge without hotlink 403s
-  const rank = (u: string): number => {
-    if (u.includes('book.com.tw')) return 0;
-    if (u.includes('kingstone.com.tw')) return 1;
-    if (u.includes('taaze.tw')) return 2;
-    if (u.includes('cover.openbd.jp')) return 3;
-    if (u.includes('books.google.com')) return 4;
-    if (u.includes('openlibrary.org')) return 5;
-    if (u.includes('s.eslite.com')) return 6;
-    return 7;
-  };
-  unique.sort((a, b) => rank(a) - rank(b));
+async function verifyCoverUrl(url: string): Promise<boolean> {
+  if (!isAllowedCoverUrl(url)) return false;
+  const referer = refererForUrl(url);
+  const res = await fetchWithTimeout(url, {
+    method: 'GET',
+    headers: {
+      ...BROWSER_HEADERS,
+      Accept: 'image/avif,image/webp,image/*,*/*;q=0.8',
+      ...(referer ? { Referer: referer } : {}),
+    },
+  });
+  if (!res?.ok || !res.body) return false;
 
-  for (const url of unique) {
-    const referer = refererForUrl(url);
-    const res = await fetchWithTimeout(url, {
-      method: 'GET',
-      headers: {
-        ...BROWSER_HEADERS,
-        Accept: 'image/avif,image/webp,image/*,*/*;q=0.8',
-        ...(referer ? { Referer: referer } : {}),
-      },
-    });
-    if (!res?.ok) continue;
-    const ct = res.headers.get('content-type') || '';
-    if (!ct.startsWith('image/')) continue;
-    // Cancel body stream immediately once headers confirm valid image
-    res.body?.cancel().catch(() => {});
-    return url;
+  const ct = (res.headers.get('content-type') || '').toLowerCase();
+  const plausibleCt =
+    ct.startsWith('image/') || ct.startsWith('application/octet-stream') || ct === '';
+  if (!plausibleCt) {
+    res.body.cancel().catch(() => {});
+    return false;
+  }
+
+  const reader = res.body.getReader();
+  try {
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    while (total < 16) {
+      const { value, done } = await reader.read();
+      if (done || !value) break;
+      chunks.push(value);
+      total += value.byteLength;
+    }
+    const head = new Uint8Array(total);
+    let offset = 0;
+    for (const c of chunks) {
+      head.set(c, offset);
+      offset += c.byteLength;
+    }
+    return sniffImageContentType(head) !== null;
+  } catch {
+    return false;
+  } finally {
+    reader.cancel().catch(() => {});
+  }
+}
+
+async function pickFirstWorkingCover(
+  candidates: string[],
+  tried: Set<string>,
+): Promise<string | undefined> {
+  for (const url of candidates) {
+    if (!url || tried.has(url)) continue;
+    tried.add(url);
+    if (await verifyCoverUrl(url)) {
+      return url;
+    }
   }
   return undefined;
 }
@@ -315,15 +341,12 @@ async function handleLookup(isbn: string, workerOrigin: string, env: Env): Promi
       : [queryGoogleBooks, queryOpenLibrary, queryEslite, queryBooksCom, queryTaaze];
 
   let merged: ProviderPartial | null = null;
-  const coverCandidates: string[] = [];
+  let verifiedRawCover: string | undefined;
+  const triedCovers = new Set<string>();
 
   for (const query of providers) {
     const res = await query(isbn);
     if (!res) continue;
-
-    if (res.coverUrl) {
-      coverCandidates.push(res.coverUrl);
-    }
 
     if (merged === null) {
       merged = res;
@@ -339,11 +362,15 @@ async function handleLookup(isbn: string, workerOrigin: string, env: Env): Promi
       };
     }
 
-    // Stop early only once we have title, authors, AND at least one non-eslite reliable cover candidate
-    const hasReliableCover = coverCandidates.some(
-      (u) => !u.includes('s.eslite.com') && isAllowedCoverUrl(u),
-    );
-    if (merged.title && merged.authors.length > 0 && hasReliableCover) {
+    // Verify cover candidates BEFORE deciding to break early (so a 403 Kingstone .webp never blocks TAAZE fallback)
+    if (!verifiedRawCover && res.coverUrl) {
+      verifiedRawCover = await pickFirstWorkingCover(
+        expandCoverCandidates(res.coverUrl),
+        triedCovers,
+      );
+    }
+
+    if (merged.title && merged.authors.length > 0 && verifiedRawCover) {
       break;
     }
   }
@@ -354,12 +381,14 @@ async function handleLookup(isbn: string, workerOrigin: string, env: Env): Promi
     });
   }
 
-  // Verify cover candidates so broken 403 URLs are skipped automatically
-  const verifiedRawCover =
-    (await pickWorkingCoverUrl(coverCandidates)) ??
-    (await pickWorkingCoverUrl([`https://covers.openlibrary.org/b/isbn/${isbn}-L.jpg?default=false`]));
+  if (!verifiedRawCover) {
+    verifiedRawCover = await pickFirstWorkingCover(
+      [`https://covers.openlibrary.org/b/isbn/${isbn}-L.jpg?default=false`],
+      triedCovers,
+    );
+  }
 
-  // Proxy bookstore cover URLs through /cover so Referer / hotlink rules never break <img>
+  // Proxy bookstore cover URLs through /cover so Referer / hotlink / octet-stream MIME rules never break <img>
   let coverUrl = verifiedRawCover;
   if (coverUrl && needsCoverProxy(coverUrl)) {
     const keyParam = env.API_KEY ? `&key=${encodeURIComponent(env.API_KEY)}` : '';
@@ -406,18 +435,22 @@ async function handleCoverProxy(targetUrl: string, env: Env): Promise<Response> 
     });
   }
 
-  const ct = upstream.headers.get('content-type') || '';
-  if (!ct.startsWith('image/')) {
-    return new Response('Upstream did not return an image', {
+  const buf = new Uint8Array(await upstream.arrayBuffer());
+  const sniffed = sniffImageContentType(buf);
+  const rawCt = (upstream.headers.get('content-type') || '').toLowerCase();
+  const finalCt = sniffed ?? (rawCt.startsWith('image/') ? rawCt : null);
+
+  if (!finalCt) {
+    return new Response('Upstream did not return a valid image', {
       status: 502,
       headers: corsHeaders(env),
     });
   }
 
-  return new Response(upstream.body, {
+  return new Response(buf, {
     status: 200,
     headers: corsHeaders(env, {
-      'Content-Type': ct,
+      'Content-Type': finalCt,
       'Cache-Control': 'public, max-age=2592000',
     }),
   });

@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import {
+  expandCoverCandidates,
   isAllowedCoverUrl,
   parseBooksComSearchHtml,
   parseEsliteResponse,
   parseKingstoneSearchHtml,
   parseTaazeSearchHtml,
+  sniffImageContentType,
 } from './parsers';
 import worker from './index';
 
@@ -95,6 +97,27 @@ describe('worker parsers & security', () => {
       coverUrl: 'https://media.taaze.tw/showLargeImage.html?sc=11100700943&width=400&height=540',
       source: 'taaze',
     });
+
+    // Strips (電子書) suffix on TAAZE and prefers .jpg over .webp on Kingstone
+    const taazeEbook = parseTaazeSearchHtml(
+      `<div class="media" data-TITLE_MAIN='農大菌物語（07） (電子書)'></div>`,
+    );
+    expect(taazeEbook?.title).toBe('農大菌物語（07）');
+
+    expect(
+      expandCoverCandidates('https://assets.kingstone.com.tw/prodassets/43f03.webp'),
+    ).toEqual([
+      'https://assets.kingstone.com.tw/prodassets/43f03.jpg',
+      'https://assets.kingstone.com.tw/prodassets/43f03.webp',
+    ]);
+
+    // Sniffs JPEG/PNG/WebP magic bytes and rejects XML error payloads
+    expect(sniffImageContentType(new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0]))).toBe(
+      'image/jpeg',
+    );
+    expect(
+      sniffImageContentType(new TextEncoder().encode('<?xml version="1.0"?><Error/>')),
+    ).toBeNull();
 
     // Must ignore "no results" pages with bestseller cards
     const ksEmpty = parseKingstoneSearchHtml(`
