@@ -58,24 +58,31 @@ export function sortBooks(books: BookRecord[], config: SortConfig): BookRecord[]
   const factor = config.direction === 'asc' ? 1 : -1;
 
   return [...books].sort((a, b) => {
+    const titleA = a.title ?? '';
+    const titleB = b.title ?? '';
+    const isbnA = a.isbn ?? '';
+    const isbnB = b.isbn ?? '';
+    const scannedA = a.scannedAt ?? '';
+    const scannedB = b.scannedAt ?? '';
+
     if (config.field === 'title') {
-      const cmp = zhCollator.compare(a.title, b.title);
-      return cmp !== 0 ? cmp * factor : a.isbn.localeCompare(b.isbn);
+      const cmp = zhCollator.compare(titleA, titleB);
+      return cmp !== 0 ? cmp * factor : isbnA.localeCompare(isbnB);
     }
 
     if (config.field === 'publishedDate') {
       const ka = normalizePublishedDateKey(a.publishedDate);
       const kb = normalizePublishedDateKey(b.publishedDate);
       // Always place books without publishedDate at the bottom regardless of asc/desc
-      if (ka === null && kb === null) return b.scannedAt.localeCompare(a.scannedAt);
+      if (ka === null && kb === null) return scannedB.localeCompare(scannedA);
       if (ka === null) return 1;
       if (kb === null) return -1;
       if (ka !== kb) return (ka - kb) * factor;
-      return zhCollator.compare(a.title, b.title);
+      return zhCollator.compare(titleA, titleB);
     }
 
     // Default: scannedAt (建檔日期)
-    const cmp = a.scannedAt.localeCompare(b.scannedAt);
-    return cmp !== 0 ? cmp * factor : a.isbn.localeCompare(b.isbn);
+    const cmp = scannedA.localeCompare(scannedB);
+    return cmp !== 0 ? cmp * factor : isbnA.localeCompare(isbnB);
   });
 }

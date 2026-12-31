@@ -27,7 +27,7 @@ export const BookCompactRow = memo(function BookCompactRow({
   const coverSrc = !imgFailed ? rawCoverSrc : undefined;
 
   return (
-    <li style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 68px' }}>
+    <li>
       <button
         type="button"
         onClick={() => onSelect(book)}

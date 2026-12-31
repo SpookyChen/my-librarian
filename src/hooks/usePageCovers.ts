@@ -32,41 +32,49 @@ export function usePageCovers(
     let cancelled = false;
 
     async function load() {
-      const isbns = visibleBooks.map((b) => b.isbn);
-      const cachedMap = await getCoversBatch(isbns);
-      if (cancelled) return;
-      setCovers(cachedMap);
+      try {
+        const isbns = visibleBooks.map((b) => b.isbn);
+        const cachedMap = await getCoversBatch(isbns);
+        if (cancelled) return;
+        setCovers(cachedMap);
 
-      // Lazily hydrate missing private repo covers ONLY for books on this page
-      if (!syncConfig || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
-        return;
-      }
-
-      const missing = visibleBooks.filter((b) => b.coverPath && !cachedMap[b.isbn]);
-      if (missing.length === 0) return;
-
-      let cursor = 0;
-      const runWorker = async () => {
-        while (!cancelled) {
-          const idx = cursor++;
-          if (idx >= missing.length) break;
-          const book = missing[idx];
-          if (!book.coverPath) continue;
-
-          const dataUrl = await downloadPrivateCover(syncConfig, book.coverPath);
-          if (cancelled || !dataUrl) continue;
-
-          await putCoverDataUrl(book.isbn, dataUrl, book.coverPath);
-          if (cancelled) return;
-          setCovers((prev) => ({ ...prev, [book.isbn]: dataUrl }));
+        // Lazily hydrate missing private repo covers ONLY for books on this page
+        if (!syncConfig || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
+          return;
         }
-      };
 
-      const workers = Array.from(
-        { length: Math.min(MAX_CONCURRENT_DOWNLOADS, missing.length) },
-        () => runWorker(),
-      );
-      await Promise.all(workers);
+        const missing = visibleBooks.filter((b) => b.coverPath && !cachedMap[b.isbn]);
+        if (missing.length === 0) return;
+
+        let cursor = 0;
+        const runWorker = async () => {
+          while (!cancelled) {
+            const idx = cursor++;
+            if (idx >= missing.length) break;
+            const book = missing[idx];
+            if (!book.coverPath) continue;
+
+            try {
+              const dataUrl = await downloadPrivateCover(syncConfig, book.coverPath);
+              if (cancelled || !dataUrl) continue;
+
+              await putCoverDataUrl(book.isbn, dataUrl, book.coverPath);
+              if (cancelled) return;
+              setCovers((prev) => ({ ...prev, [book.isbn]: dataUrl }));
+            } catch {
+              // Ignore single-cover download/cache error so other covers still hydrate
+            }
+          }
+        };
+
+        const workers = Array.from(
+          { length: Math.min(MAX_CONCURRENT_DOWNLOADS, missing.length) },
+          () => runWorker(),
+        );
+        await Promise.all(workers);
+      } catch {
+        // Never break book list rendering if IndexedDB cover cache read fails
+      }
     }
 
     void load();

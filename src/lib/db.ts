@@ -55,28 +55,40 @@ function getDb(): Promise<IDBPDatabase<LibrarianDbSchema>> {
         }
 
         // v3 migration: move heavy inline coverDataUrl blobs out of `books` into `covers`
-        // so loading thousands of book records stays lightweight (~300B/book)
+        // Read via getAll() instead of holding an open cursor across cross-store puts (safer on WebKit)
         if (oldVersion > 0 && oldVersion < 3) {
           const bookStore = tx.objectStore('books');
           const coverStore = tx.objectStore('covers');
-          let cursor = await bookStore.openCursor();
-          while (cursor) {
-            const book = cursor.value;
+          const existingBooks = await bookStore.getAll();
+          for (const book of existingBooks) {
             if (book.coverDataUrl) {
               await coverStore.put({
                 isbn: book.isbn,
                 dataUrl: book.coverDataUrl,
                 coverPath: book.coverPath,
-                updatedAt: book.updatedAt,
+                updatedAt: book.updatedAt ?? new Date().toISOString(),
               });
               const slim = { ...book };
               delete slim.coverDataUrl;
-              await cursor.update(slim);
+              await bookStore.put(slim);
             }
-            cursor = await cursor.continue();
           }
         }
       },
+      blocking(_currentVersion, _blockedVersion, event) {
+        // Release stale connection immediately so PWA SW reload / another tab can upgrade cleanly
+        const target = event.target as IDBDatabase | null;
+        target?.close();
+        dbPromise = null;
+      },
+      terminated() {
+        // Safari/iOS PWA may terminate IDB connections while backgrounded; reopen cleanly on next call
+        dbPromise = null;
+      },
+    }).catch((err) => {
+      // Never cache a rejected openDB promise permanently
+      dbPromise = null;
+      throw err;
     });
   }
   return dbPromise;
@@ -95,7 +107,7 @@ function stripInlineCover(book: BookRecord): BookRecord {
 export async function getAllBooks(): Promise<BookRecord[]> {
   const db = await getDb();
   const rows = await db.getAll('books');
-  return rows.sort((a, b) => b.scannedAt.localeCompare(a.scannedAt));
+  return rows.sort((a, b) => (b.scannedAt ?? '').localeCompare(a.scannedAt ?? ''));
 }
 
 export async function getBook(isbn: string): Promise<BookRecord | undefined> {

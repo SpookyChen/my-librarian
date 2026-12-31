@@ -48,7 +48,6 @@ export const BookCard = memo(function BookCard({
   return (
     <article
       onClick={() => onSelect(book)}
-      style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 340px' }}
       className="group flex cursor-pointer flex-col overflow-hidden rounded-2xl border border-slate-800/90 bg-slate-900/80 transition hover:border-amber-400/50 hover:bg-slate-900"
     >
       {/* Cover */}

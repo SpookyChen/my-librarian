@@ -187,11 +187,16 @@ export function App() {
   );
 
   const reloadBooks = useCallback(async () => {
-    const list = await getAllBooks();
-    setBooks(list);
-    setCoverRevision((r) => r + 1);
-    setLoading(false);
-  }, []);
+    try {
+      const list = await getAllBooks();
+      setBooks(list);
+      setCoverRevision((r) => r + 1);
+    } catch (err) {
+      showToast('error', err instanceof Error ? `讀取本機書庫失敗：${err.message}` : '讀取本機書庫失敗');
+    } finally {
+      setLoading(false);
+    }
+  }, [showToast]);
 
   const openBookEditor = useCallback(async (book: BookRecord) => {
     const full = (await getBookWithCover(book.isbn)) ?? book;
@@ -664,11 +669,11 @@ export function App() {
 
       if (!q) return true;
       return (
-        b.title.toLowerCase().includes(q) ||
-        b.isbn.includes(q) ||
-        b.authors.some((a) => a.toLowerCase().includes(q)) ||
+        (b.title ?? '').toLowerCase().includes(q) ||
+        (b.isbn ?? '').includes(q) ||
+        (b.authors ?? []).some((a) => a.toLowerCase().includes(q)) ||
         (b.publisher?.toLowerCase().includes(q) ?? false) ||
-        b.tags.some((t) => t.toLowerCase().includes(q))
+        (b.tags ?? []).some((t) => t.toLowerCase().includes(q))
       );
     });
     return sortBooks(matched, sortConfig);
@@ -694,7 +699,7 @@ export function App() {
 
   const handlePageChange = (nextPage: number) => {
     setCurrentPage(nextPage);
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    window.scrollTo({ top: 0, behavior: 'auto' });
   };
 
   const handlePageSizeChange = (nextSize: PageSizeOption) => {
@@ -1092,10 +1097,7 @@ export function App() {
             {viewMode === 'list' ? (
               <ul className="divide-y divide-slate-800/80 overflow-hidden rounded-2xl border border-slate-800/90 bg-slate-900/60">
                 {paginated.items.map((book) => (
-                  <li
-                    key={book.isbn}
-                    style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 48px' }}
-                  >
+                  <li key={book.isbn}>
                     <button
                       type="button"
                       onClick={() => void openBookEditor(book)}
