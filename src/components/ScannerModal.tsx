@@ -1,6 +1,6 @@
-import { useState } from 'react';
-import { Flashlight, FlashlightOff, Layers, Loader2, X } from 'lucide-react';
-import { useCameraScanner } from '../hooks/useCameraScanner';
+import { useEffect, useState } from 'react';
+import { Camera, Flashlight, FlashlightOff, Layers, Loader2, X } from 'lucide-react';
+import { detectIsbnFromImageFile, useCameraScanner } from '../hooks/useCameraScanner';
 import { normalizeIsbn } from '../lib/isbn';
 
 interface ScannerModalProps {
@@ -24,11 +24,23 @@ export function ScannerModal({
 }: ScannerModalProps) {
   const [manualInput, setManualInput] = useState('');
   const [inputError, setInputError] = useState<string | null>(null);
+  const [photoDecoding, setPhotoDecoding] = useState(false);
 
-  const { videoRef, status, errorMessage, torchSupported, torchOn, toggleTorch } = useCameraScanner({
-    active: open,
-    onDetect,
-  });
+  const { videoRef, status, errorMessage, engineLabel, torchSupported, torchOn, toggleTorch } =
+    useCameraScanner({
+      active: open,
+      onDetect,
+    });
+
+  // Lock background scroll while scanner modal is open on iOS Safari
+  useEffect(() => {
+    if (!open) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [open]);
 
   if (!open) return null;
 
@@ -44,33 +56,64 @@ export function ScannerModal({
     onDetect(isbn);
   };
 
+  const handlePhotoCapture = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setPhotoDecoding(true);
+    setInputError(null);
+    try {
+      const isbn = await detectIsbnFromImageFile(file);
+      if (!isbn) {
+        setInputError('照片中未辨識到 978 / 979 ISBN 條碼，請對焦清晰後再拍一次。');
+        return;
+      }
+      onDetect(isbn);
+    } catch {
+      setInputError('照片辨識失敗，請重試或改手動輸入 ISBN。');
+    } finally {
+      setPhotoDecoding(false);
+    }
+  };
+
   return (
-    <div className="fixed inset-0 z-50 flex flex-col bg-slate-950/95 backdrop-blur-sm">
-      {/* Header */}
-      <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
-        <div className="flex items-center gap-2">
-          <span className="text-sm font-semibold text-slate-100">掃描書籍條碼</span>
+    <div className="fixed inset-0 z-50 flex h-[100dvh] max-h-[100dvh] w-full flex-col overflow-hidden bg-slate-950">
+      {/* Header with iOS safe-area top inset & large tap targets */}
+      <div
+        className="z-20 flex shrink-0 items-center justify-between gap-2 border-b border-slate-800 bg-slate-950/95 px-3 pb-2.5"
+        style={{
+          paddingTop: 'max(0.75rem, env(safe-area-inset-top))',
+          paddingLeft: 'max(0.75rem, env(safe-area-inset-left))',
+          paddingRight: 'max(0.75rem, env(safe-area-inset-right))',
+        }}
+      >
+        <div className="flex min-w-0 items-center gap-2">
           <button
             type="button"
             onClick={onToggleBatchMode}
-            className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium transition ${
+            className={`inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl px-3 text-xs font-medium transition ${
               batchMode
                 ? 'bg-amber-400/20 text-amber-300 ring-1 ring-amber-400/50'
-                : 'bg-slate-800 text-slate-400 hover:text-slate-200'
+                : 'bg-slate-800 text-slate-300 hover:text-slate-100'
             }`}
           >
-            <Layers className="h-3.5 w-3.5" />
-            連掃模式 {batchMode ? '開' : '關'}
+            <Layers className="h-4 w-4" />
+            連掃 {batchMode ? '開' : '關'}
           </button>
+
+          {engineLabel && status === 'scanning' && (
+            <span className="truncate text-[11px] text-emerald-400/90">● {engineLabel}</span>
+          )}
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex shrink-0 items-center gap-2">
           {torchSupported && (
             <button
               type="button"
               onClick={toggleTorch}
               aria-label="切換手電筒"
-              className={`rounded-lg p-2 transition ${
+              className={`flex h-10 w-10 items-center justify-center rounded-xl transition ${
                 torchOn
                   ? 'bg-amber-400 text-slate-950'
                   : 'bg-slate-800 text-slate-200 hover:bg-slate-700'
@@ -83,47 +126,51 @@ export function ScannerModal({
             type="button"
             onClick={onClose}
             aria-label="關閉掃描器"
-            className="rounded-lg bg-slate-800 p-2 text-slate-200 hover:bg-slate-700"
+            className="inline-flex h-10 items-center gap-1 rounded-xl bg-slate-800 px-3 text-xs font-semibold text-slate-100 hover:bg-slate-700 active:bg-slate-600"
           >
             <X className="h-4 w-4" />
+            關閉
           </button>
         </div>
       </div>
 
-      {/* Camera Viewport */}
-      <div className="relative flex flex-1 items-center justify-center overflow-hidden bg-black">
+      {/* Camera Viewport — min-h-0 + absolute video prevents iOS intrinsic video blow-up */}
+      <div className="relative min-h-0 w-full flex-1 overflow-hidden bg-black">
         <video
           ref={videoRef}
           playsInline
+          autoPlay
           muted
-          className="h-full w-full object-cover"
+          className="absolute inset-0 h-full w-full object-cover"
         />
 
         {/* Viewfinder Frame */}
         {status === 'scanning' && (
-          <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center p-6">
-            <div className="relative h-44 w-full max-w-sm rounded-2xl border-2 border-amber-400/80 shadow-[0_0_0_9999px_rgba(2,6,23,0.58)]">
+          <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center px-6">
+            <div className="relative aspect-[2.2/1] w-full max-w-[300px] rounded-2xl border-2 border-amber-400/90 shadow-[0_0_0_9999px_rgba(2,6,23,0.55)]">
               <div className="absolute inset-x-4 top-1/2 h-0.5 -translate-y-1/2 bg-amber-400/90 shadow-[0_0_12px_rgba(251,191,36,0.9)]" />
             </div>
-            <p className="mt-4 rounded-full bg-slate-950/75 px-3 py-1 text-xs text-slate-200">
-              將書背 978 / 979 ISBN 條碼對準框線（日文書請避開 192 價格碼）
+            <p className="mt-3 max-w-xs rounded-xl bg-slate-950/80 px-3 py-1.5 text-center text-[11px] leading-relaxed text-slate-200">
+              手機距離條碼約 15–20 公分對焦最清晰（請對準 978 / 979 條碼）
             </p>
           </div>
         )}
 
-        {status === 'starting' && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-slate-950/80 text-slate-200">
+        {(status === 'starting' || photoDecoding) && (
+          <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-3 bg-slate-950/80 text-slate-200">
             <Loader2 className="h-7 w-7 animate-spin text-amber-400" />
-            <span className="text-sm">正在啟動鏡頭與條碼引擎…</span>
+            <span className="text-sm">
+              {photoDecoding ? '正在辨識照片條碼…' : '正在啟動鏡頭與條碼引擎…'}
+            </span>
           </div>
         )}
 
         {status === 'error' && (
-          <div className="absolute inset-0 flex items-center justify-center bg-slate-950/90 p-6">
+          <div className="absolute inset-0 z-10 flex items-center justify-center bg-slate-950/90 p-5">
             <div className="max-w-sm rounded-2xl border border-rose-500/30 bg-rose-950/40 p-5 text-center">
               <p className="text-sm font-medium text-rose-200">{errorMessage}</p>
               <p className="mt-2 text-xs text-slate-400">
-                可直接使用下方手動輸入，或外接 USB / 藍牙條碼掃描器。
+                可改點下方「拍照辨識」使用 iPhone 原生微距相機，或直接手動輸入 ISBN。
               </p>
             </div>
           </div>
@@ -131,18 +178,38 @@ export function ScannerModal({
 
         {/* Batch feedback pill */}
         {batchMode && (batchCount > 0 || lastScannedLabel) && (
-          <div className="absolute bottom-4 left-1/2 -translate-x-1/2 rounded-full border border-emerald-500/40 bg-slate-950/90 px-4 py-1.5 text-xs text-emerald-300 shadow-lg">
+          <div className="absolute bottom-3 left-1/2 z-10 max-w-[90%] -translate-x-1/2 truncate rounded-full border border-emerald-500/40 bg-slate-950/90 px-3.5 py-1.5 text-xs text-emerald-300 shadow-lg">
             本次已連掃 {batchCount} 本{lastScannedLabel ? ` · ${lastScannedLabel}` : ''}
           </div>
         )}
       </div>
 
-      {/* Fallback Manual ISBN Bar */}
+      {/* Bottom Controls: Native Camera Fallback + Manual ISBN (16px font prevents iOS Safari auto-zoom) */}
       <form
         onSubmit={handleManualSubmit}
-        className="border-t border-slate-800 bg-slate-900 px-4 py-3"
+        className="z-20 shrink-0 border-t border-slate-800 bg-slate-900 px-3 pt-2.5"
+        style={{
+          paddingBottom: 'max(0.75rem, env(safe-area-inset-bottom))',
+          paddingLeft: 'max(0.75rem, env(safe-area-inset-left))',
+          paddingRight: 'max(0.75rem, env(safe-area-inset-right))',
+        }}
       >
-        <div className="mx-auto flex max-w-lg gap-2">
+        <div className="mx-auto flex max-w-lg items-center gap-2">
+          <label
+            title="使用 iPhone 原生相機拍照辨識條碼（近拍對焦更穩）"
+            className="inline-flex h-11 shrink-0 cursor-pointer items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-800 px-3 text-xs font-medium text-slate-100 hover:bg-slate-700 active:bg-slate-600"
+          >
+            <Camera className="h-4 w-4 text-amber-400" />
+            <span>拍照辨識</span>
+            <input
+              type="file"
+              accept="image/*"
+              capture="environment"
+              onChange={handlePhotoCapture}
+              className="hidden"
+            />
+          </label>
+
           <input
             type="text"
             inputMode="numeric"
@@ -151,17 +218,20 @@ export function ScannerModal({
               setManualInput(e.target.value);
               if (inputError) setInputError(null);
             }}
-            placeholder="條碼模糊？直接輸入 ISBN-10 / ISBN-13"
-            className="flex-1 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-amber-400 focus:outline-none"
+            placeholder="手動輸入 ISBN"
+            className="h-11 min-w-0 flex-1 rounded-xl border border-slate-700 bg-slate-950 px-3 text-base text-slate-100 placeholder:text-slate-500 focus:border-amber-400 focus:outline-none sm:text-sm"
           />
+
           <button
             type="submit"
-            className="rounded-xl bg-amber-400 px-4 py-2 text-sm font-semibold text-slate-950 hover:bg-amber-300"
+            className="h-11 shrink-0 rounded-xl bg-amber-400 px-3.5 text-sm font-semibold text-slate-950 hover:bg-amber-300"
           >
             查詢
           </button>
         </div>
-        {inputError && <p className="mx-auto mt-1.5 max-w-lg text-xs text-rose-400">{inputError}</p>}
+        {inputError && (
+          <p className="mx-auto mt-1.5 max-w-lg text-xs text-rose-400">{inputError}</p>
+        )}
       </form>
     </div>
   );

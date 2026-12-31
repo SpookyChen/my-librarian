@@ -4,8 +4,10 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "build": "tsc -b && vite build",
+    "prepare-wasm": "node -e \"import('node:fs').then(fs=>{fs.mkdirSync('src/wasm',{recursive:true});fs.copyFileSync('node_modules/zxing-wasm/dist/reader/zxing_reader.wasm','src/wasm/zxing_reader.wasm')})\"",
+    "postinstall": "npm run prepare-wasm",
+    "dev": "npm run prepare-wasm && vite",
+    "build": "npm run prepare-wasm && tsc -b && vite build",
     "preview": "vite preview",
     "test": "vitest run",
     "typecheck": "tsc -b --noEmit"
