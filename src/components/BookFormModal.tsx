@@ -124,6 +124,7 @@ export function BookFormModal({
         if (meta.publisher) setPublisher(meta.publisher);
         if (meta.publishedDate) setPublishedDate(meta.publishedDate);
         if (meta.coverUrl) setCoverUrl(meta.coverUrl);
+        if (meta.coverDataUrl) setCoverDataUrl(meta.coverDataUrl);
         if (meta.lookupStatus) setLookupStatus(meta.lookupStatus);
         setInfoMessage('已從公開 API 更新書目資料');
       }

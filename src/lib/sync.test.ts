@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { BookRecord } from '../types/book';
 import { base64ToUtf8, mergeLibraryStates, utf8ToBase64 } from './sync';
+import { sanitizeCoverUrlForStorage } from './cover';
 import { buildPairingUrl, parsePairingBundle, parsePairingHash } from './pairing';
 
 function makeBook(overrides: Partial<BookRecord> & { isbn: string }): BookRecord {
@@ -111,5 +112,17 @@ describe('sync utilities', () => {
       url: 'https://librarian-proxy.spooky.workers.dev',
       apiKey: 'wk_secret',
     });
+  });
+
+  it('strips Worker /cover proxy wrapper and embedded key param before writing books.json', () => {
+    expect(
+      sanitizeCoverUrlForStorage(
+        'https://librarian-proxy.mylibrarian.workers.dev/cover?url=https%3A%2F%2Fassets.kingstone.com.tw%2Fprodassets%2Fabc.jpg&key=secret123',
+      ),
+    ).toBe('https://assets.kingstone.com.tw/prodassets/abc.jpg');
+
+    expect(sanitizeCoverUrlForStorage('https://books.google.com/books/content?id=1&key=abc')).toBe(
+      'https://books.google.com/books/content?id=1',
+    );
   });
 });

@@ -189,8 +189,12 @@ export function App() {
             publisher: hit.publisher || draft.publisher,
             publishedDate: hit.publishedDate || draft.publishedDate,
             coverUrl: hit.coverUrl || draft.coverUrl,
+            coverDataUrl: hit.coverDataUrl || draft.coverDataUrl,
+            // Clear coverPath if we got a fresh local WebP so next sync uploads covers/{isbn}.webp
+            coverPath: hit.coverDataUrl ? undefined : draft.coverPath,
             source: 'worker',
-            lookupStatus: hit.coverUrl || draft.coverDataUrl ? 'resolved' : 'pending',
+            lookupStatus:
+              hit.coverDataUrl || hit.coverUrl || draft.coverDataUrl ? 'resolved' : 'pending',
             updatedAt: new Date().toISOString(),
           };
           await putBook(updated);
@@ -251,8 +255,11 @@ export function App() {
             publisher: hit.publisher || book.publisher,
             publishedDate: hit.publishedDate || book.publishedDate,
             coverUrl: hit.coverUrl || book.coverUrl,
+            coverDataUrl: hit.coverDataUrl || book.coverDataUrl,
+            coverPath: hit.coverDataUrl ? undefined : book.coverPath,
             source: 'worker',
-            lookupStatus: hit.coverUrl || book.coverDataUrl ? 'resolved' : 'pending',
+            lookupStatus:
+              hit.coverDataUrl || hit.coverUrl || book.coverDataUrl ? 'resolved' : 'pending',
             updatedAt: new Date().toISOString(),
           };
           await putBook(updated);
@@ -473,6 +480,7 @@ export function App() {
           publisher: meta.publisher,
           publishedDate: meta.publishedDate,
           coverUrl: meta.coverUrl,
+          coverDataUrl: meta.coverDataUrl,
           source: meta.source,
           lookupStatus: meta.lookupStatus,
           updatedAt: new Date().toISOString(),
@@ -485,7 +493,7 @@ export function App() {
         );
         setLastScannedLabel(resolved.title);
 
-        const suffix = resolved.coverUrl ? '' : '（缺封面，已標記待補件）';
+        const suffix = resolved.coverDataUrl || resolved.coverUrl ? '' : '（缺封面，已標記待補件）';
         showToast('success', `已記錄《${resolved.title}》${suffix}`);
       } finally {
         setLookingUpIsbn((curr) => (curr === isbn ? null : curr));
@@ -905,6 +913,7 @@ export function App() {
             publisher: meta.publisher,
             publishedDate: meta.publishedDate,
             coverUrl: meta.coverUrl,
+            coverDataUrl: meta.coverDataUrl,
             source: meta.source,
             lookupStatus: meta.lookupStatus,
           };

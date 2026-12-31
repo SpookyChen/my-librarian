@@ -1,5 +1,6 @@
 import type { BookRecord, BooksExportPayload, GitHubSyncConfig } from '../types/book';
 import { applySyncedState, getAllBooks, getAllTombstones, mergeBookRecords } from './db';
+import { fetchAndCompressCover, sanitizeCoverUrlForStorage } from './cover';
 
 const CONFIG_STORAGE_KEY = 'librarian.syncConfig.v1';
 const LAST_SYNC_STORAGE_KEY = 'librarian.lastSyncAt.v1';
@@ -126,11 +127,15 @@ export function mergeLibraryStates(
   return { books: mergedBooks, deleted: mergedDeleted };
 }
 
-/** Strip local-only base64 coverDataUrl before writing books.json so git repo stays lean */
+/** Strip local-only base64 coverDataUrl and scrub any Worker proxy API keys before writing books.json */
 function stripForRemoteJson(books: BookRecord[]): BookRecord[] {
   return books.map((book) => {
     const copy = { ...book };
     delete copy.coverDataUrl;
+    if (copy.coverUrl) {
+      copy.coverUrl = sanitizeCoverUrlForStorage(copy.coverUrl);
+      if (!copy.coverUrl) delete copy.coverUrl;
+    }
     return copy;
   });
 }
@@ -301,7 +306,20 @@ export async function syncWithGitHub(config: GitHubSyncConfig, attempt = 0): Pro
 
   let coversSynced = 0;
 
-  // 1. Upload manually captured local covers that don't yet have a coverPath in the repo
+  // 0. Migrate any legacy books that stored a Worker /cover?url=... URL without local WebP yet
+  for (const book of mergedBooks) {
+    if (!book.coverDataUrl && !book.coverPath && book.coverUrl?.includes('/cover?url=')) {
+      const compressed = await fetchAndCompressCover(book.coverUrl);
+      if (compressed) {
+        book.coverDataUrl = compressed;
+      }
+    }
+    if (book.coverUrl) {
+      book.coverUrl = sanitizeCoverUrlForStorage(book.coverUrl);
+    }
+  }
+
+  // 1. Upload locally-compressed covers (from Worker or camera capture) to covers/{isbn}.webp
   for (const book of mergedBooks) {
     if (book.coverDataUrl && !book.coverPath) {
       const uploadedPath = await uploadLocalCover(config, book.isbn, book.coverDataUrl);

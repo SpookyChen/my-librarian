@@ -40,9 +40,11 @@ export async function retryPendingLookups(): Promise<RetryQueueResult> {
       publisher: latest.publisher || meta.publisher,
       publishedDate: latest.publishedDate || meta.publishedDate,
       coverUrl: latest.coverUrl || meta.coverUrl,
+      coverDataUrl: latest.coverDataUrl || meta.coverDataUrl,
       source: meta.title ? meta.source : latest.source,
       lookupStatus:
-        (meta.title || !isPlaceholderTitle) && (latest.coverUrl || latest.coverDataUrl || meta.coverUrl)
+        (meta.title || !isPlaceholderTitle) &&
+        (latest.coverUrl || latest.coverDataUrl || meta.coverDataUrl || meta.coverUrl)
           ? 'resolved'
           : 'pending',
       updatedAt: new Date().toISOString(),

@@ -1,4 +1,5 @@
 import type { BookSource, LookupStatus, WorkerConfig } from '../types/book';
+import { fetchAndCompressCover, sanitizeCoverUrlForStorage } from './cover';
 import { loadWorkerConfig, normalizeWorkerUrl } from './workerConfig';
 
 export interface LookupBookMetadata {
@@ -8,6 +9,7 @@ export interface LookupBookMetadata {
   publisher?: string;
   publishedDate?: string;
   coverUrl?: string;
+  coverDataUrl?: string;
   source: BookSource;
   lookupStatus: LookupStatus;
 }
@@ -18,6 +20,7 @@ interface ProviderResult {
   publisher?: string;
   publishedDate?: string;
   coverUrl?: string;
+  coverDataUrl?: string;
   source: 'google' | 'openbd' | 'openlibrary' | 'worker';
 }
 
@@ -44,6 +47,7 @@ interface WorkerLookupResponse {
   publisher?: string;
   publishedDate?: string;
   coverUrl?: string;
+  rawCoverUrl?: string;
 }
 
 export async function queryWorkerProxy(
@@ -64,12 +68,23 @@ export async function queryWorkerProxy(
   );
   if (!data?.found || !data.title) return null;
 
+  // Immediately fetch & compress cover via CORS-enabled Worker /cover into local WebP
+  let coverDataUrl: string | undefined;
+  if (data.coverUrl) {
+    coverDataUrl = await fetchAndCompressCover(data.coverUrl, headers);
+  }
+
+  // Store only the clean upstream URL (never store Worker URL with embedded ?key= in books.json)
+  const cleanCoverUrl =
+    data.rawCoverUrl || sanitizeCoverUrlForStorage(data.coverUrl) || undefined;
+
   return {
     title: data.title,
     authors: Array.isArray(data.authors) ? data.authors : [],
     publisher: data.publisher,
     publishedDate: data.publishedDate,
-    coverUrl: data.coverUrl,
+    coverUrl: cleanCoverUrl,
+    coverDataUrl,
     source: 'worker',
   };
 }
@@ -235,10 +250,11 @@ export async function lookupBookByIsbn(isbn: string): Promise<LookupBookMetadata
         publisher: current.publisher || result.publisher,
         publishedDate: current.publishedDate || result.publishedDate,
         coverUrl: current.coverUrl || result.coverUrl,
+        coverDataUrl: current.coverDataUrl || result.coverDataUrl,
       };
     }
 
-    if (merged.title && merged.coverUrl) {
+    if (merged.title && (merged.coverDataUrl || merged.coverUrl)) {
       break;
     }
   }
@@ -252,15 +268,22 @@ export async function lookupBookByIsbn(isbn: string): Promise<LookupBookMetadata
     };
   }
 
+  // Try compressing CORS-friendly direct covers (e.g. OpenBD / Open Library) locally as well
+  let coverDataUrl = merged.coverDataUrl;
+  if (!coverDataUrl && merged.coverUrl) {
+    coverDataUrl = await fetchAndCompressCover(merged.coverUrl);
+  }
+
   return {
     isbn,
     title: merged.title,
     authors: merged.authors ?? [],
     publisher: merged.publisher,
     publishedDate: merged.publishedDate,
-    coverUrl: merged.coverUrl,
+    coverUrl: sanitizeCoverUrlForStorage(merged.coverUrl),
+    coverDataUrl,
     source: merged.source,
-    // Mark pending if cover is still missing so Phase 3 GitHub Actions can enrich it
-    lookupStatus: merged.coverUrl ? 'resolved' : 'pending',
+    // Mark pending if cover is still missing so Phase 3 can enrich it
+    lookupStatus: coverDataUrl || merged.coverUrl ? 'resolved' : 'pending',
   };
 }
