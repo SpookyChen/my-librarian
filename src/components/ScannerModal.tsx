@@ -32,7 +32,7 @@ export function ScannerModal({
       onDetect,
     });
 
-  // Lock background scroll while scanner modal is open on iOS Safari
+  // Lock background scroll while scanner modal is open on iOS Safari / PWA
   useEffect(() => {
     if (!open) return;
     const prevOverflow = document.body.style.overflow;
@@ -79,59 +79,31 @@ export function ScannerModal({
 
   return (
     <div className="fixed inset-0 z-50 flex h-[100dvh] max-h-[100dvh] w-full flex-col overflow-hidden bg-slate-950">
-      {/* Header with iOS safe-area top inset & large tap targets */}
+      {/* Slim Top Status Bar — extra safe-area padding avoids Dynamic Island / iOS PWA status bar */}
       <div
-        className="z-20 flex shrink-0 items-center justify-between gap-2 border-b border-slate-800 bg-slate-950/95 px-3 pb-2.5"
+        className="z-20 flex shrink-0 items-center justify-between gap-2 border-b border-slate-800 bg-slate-950/95 px-4 pb-2.5"
         style={{
-          paddingTop: 'max(0.75rem, env(safe-area-inset-top))',
-          paddingLeft: 'max(0.75rem, env(safe-area-inset-left))',
-          paddingRight: 'max(0.75rem, env(safe-area-inset-right))',
+          paddingTop: 'calc(env(safe-area-inset-top, 0px) + 1rem)',
+          paddingLeft: 'max(1rem, env(safe-area-inset-left))',
+          paddingRight: 'max(1rem, env(safe-area-inset-right))',
         }}
       >
         <div className="flex min-w-0 items-center gap-2">
-          <button
-            type="button"
-            onClick={onToggleBatchMode}
-            className={`inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl px-3 text-xs font-medium transition ${
-              batchMode
-                ? 'bg-amber-400/20 text-amber-300 ring-1 ring-amber-400/50'
-                : 'bg-slate-800 text-slate-300 hover:text-slate-100'
-            }`}
-          >
-            <Layers className="h-4 w-4" />
-            連掃 {batchMode ? '開' : '關'}
-          </button>
-
+          <span className="text-sm font-semibold text-slate-100">掃描書籍條碼</span>
           {engineLabel && status === 'scanning' && (
-            <span className="truncate text-[11px] text-emerald-400/90">● {engineLabel}</span>
+            <span className="truncate text-[11px] text-emerald-400">● {engineLabel}</span>
           )}
         </div>
 
-        <div className="flex shrink-0 items-center gap-2">
-          {torchSupported && (
-            <button
-              type="button"
-              onClick={toggleTorch}
-              aria-label="切換手電筒"
-              className={`flex h-10 w-10 items-center justify-center rounded-xl transition ${
-                torchOn
-                  ? 'bg-amber-400 text-slate-950'
-                  : 'bg-slate-800 text-slate-200 hover:bg-slate-700'
-              }`}
-            >
-              {torchOn ? <Flashlight className="h-4 w-4" /> : <FlashlightOff className="h-4 w-4" />}
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="關閉掃描器"
-            className="inline-flex h-10 items-center gap-1 rounded-xl bg-slate-800 px-3 text-xs font-semibold text-slate-100 hover:bg-slate-700 active:bg-slate-600"
-          >
-            <X className="h-4 w-4" />
-            關閉
-          </button>
-        </div>
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label="關閉掃描器"
+          className="inline-flex h-9 shrink-0 items-center gap-1 rounded-xl bg-slate-800 px-3 text-xs font-semibold text-slate-100 hover:bg-slate-700 active:bg-slate-600"
+        >
+          <X className="h-4 w-4" />
+          關閉
+        </button>
       </div>
 
       {/* Camera Viewport — min-h-0 + absolute video prevents iOS intrinsic video blow-up */}
@@ -184,32 +156,76 @@ export function ScannerModal({
         )}
       </div>
 
-      {/* Bottom Controls: Native Camera Fallback + Manual ISBN (16px font prevents iOS Safari auto-zoom) */}
-      <form
-        onSubmit={handleManualSubmit}
-        className="z-20 shrink-0 border-t border-slate-800 bg-slate-900 px-3 pt-2.5"
+      {/* Bottom Thumb Control Dock — all key controls reachable without touching iOS top notch area */}
+      <div
+        className="z-20 shrink-0 space-y-2.5 border-t border-slate-800 bg-slate-900 px-3 pt-2.5"
         style={{
           paddingBottom: 'max(0.75rem, env(safe-area-inset-bottom))',
           paddingLeft: 'max(0.75rem, env(safe-area-inset-left))',
           paddingRight: 'max(0.75rem, env(safe-area-inset-right))',
         }}
       >
-        <div className="mx-auto flex max-w-lg items-center gap-2">
-          <label
-            title="使用 iPhone 原生相機拍照辨識條碼（近拍對焦更穩）"
-            className="inline-flex h-11 shrink-0 cursor-pointer items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-800 px-3 text-xs font-medium text-slate-100 hover:bg-slate-700 active:bg-slate-600"
-          >
-            <Camera className="h-4 w-4 text-amber-400" />
-            <span>拍照辨識</span>
-            <input
-              type="file"
-              accept="image/*"
-              capture="environment"
-              onChange={handlePhotoCapture}
-              className="hidden"
-            />
-          </label>
+        <div className="mx-auto flex max-w-lg items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onToggleBatchMode}
+              className={`inline-flex h-10 items-center gap-1.5 rounded-xl px-3 text-xs font-medium transition ${
+                batchMode
+                  ? 'bg-amber-400/20 text-amber-300 ring-1 ring-amber-400/50'
+                  : 'bg-slate-800 text-slate-200 hover:bg-slate-700'
+              }`}
+            >
+              <Layers className="h-4 w-4" />
+              連掃 {batchMode ? '開' : '關'}
+            </button>
 
+            <label
+              title="使用 iPhone 原生相機拍照辨識條碼（近拍對焦更穩）"
+              className="inline-flex h-10 cursor-pointer items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-800 px-3 text-xs font-medium text-slate-100 hover:bg-slate-700 active:bg-slate-600"
+            >
+              <Camera className="h-4 w-4 text-amber-400" />
+              <span>拍照辨識</span>
+              <input
+                type="file"
+                accept="image/*"
+                capture="environment"
+                onChange={handlePhotoCapture}
+                className="hidden"
+              />
+            </label>
+
+            {torchSupported && (
+              <button
+                type="button"
+                onClick={toggleTorch}
+                aria-label="切換手電筒"
+                className={`flex h-10 w-10 items-center justify-center rounded-xl transition ${
+                  torchOn
+                    ? 'bg-amber-400 text-slate-950'
+                    : 'bg-slate-800 text-slate-200 hover:bg-slate-700'
+                }`}
+              >
+                {torchOn ? (
+                  <Flashlight className="h-4 w-4" />
+                ) : (
+                  <FlashlightOff className="h-4 w-4" />
+                )}
+              </button>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={onClose}
+            className="inline-flex h-10 items-center gap-1 rounded-xl border border-slate-700 bg-slate-800 px-3.5 text-xs font-semibold text-slate-100 hover:bg-slate-700 active:bg-slate-600"
+          >
+            <X className="h-4 w-4" />
+            關閉
+          </button>
+        </div>
+
+        <form onSubmit={handleManualSubmit} className="mx-auto flex max-w-lg items-center gap-2">
           <input
             type="text"
             inputMode="numeric"
@@ -218,21 +234,22 @@ export function ScannerModal({
               setManualInput(e.target.value);
               if (inputError) setInputError(null);
             }}
-            placeholder="手動輸入 ISBN"
+            placeholder="手動輸入 ISBN-10 / ISBN-13"
             className="h-11 min-w-0 flex-1 rounded-xl border border-slate-700 bg-slate-950 px-3 text-base text-slate-100 placeholder:text-slate-500 focus:border-amber-400 focus:outline-none sm:text-sm"
           />
 
           <button
             type="submit"
-            className="h-11 shrink-0 rounded-xl bg-amber-400 px-3.5 text-sm font-semibold text-slate-950 hover:bg-amber-300"
+            className="h-11 shrink-0 rounded-xl bg-amber-400 px-4 text-sm font-semibold text-slate-950 hover:bg-amber-300"
           >
             查詢
           </button>
-        </div>
+        </form>
+
         {inputError && (
-          <p className="mx-auto mt-1.5 max-w-lg text-xs text-rose-400">{inputError}</p>
+          <p className="mx-auto max-w-lg text-xs text-rose-400">{inputError}</p>
         )}
-      </form>
+      </div>
     </div>
   );
 }
