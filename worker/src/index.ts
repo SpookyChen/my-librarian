@@ -71,6 +71,20 @@ async function fetchWithTimeout(url: string, init: RequestInit = {}): Promise<Re
   }
 }
 
+async function fetchWithBackoff(
+  url: string,
+  init: RequestInit = {},
+  retryDelayMs = 1200,
+): Promise<Response | null> {
+  const first = await fetchWithTimeout(url, init);
+  if (first && first.status !== 429 && first.status !== 502 && first.status !== 503) {
+    return first;
+  }
+  // Brief cooldown when a bookstore temporarily throttles burst scans
+  await new Promise((r) => setTimeout(r, retryDelayMs));
+  return fetchWithTimeout(url, init);
+}
+
 type ProviderPartial = Omit<WorkerBookMetadata, 'isbn'>;
 
 async function queryEslite(isbn: string): Promise<ProviderPartial | null> {
@@ -124,7 +138,7 @@ async function queryBooksCom(isbn: string): Promise<ProviderPartial | null> {
 }
 
 async function queryKingstone(isbn: string): Promise<ProviderPartial | null> {
-  const res = await fetchWithTimeout(
+  const res = await fetchWithBackoff(
     `https://www.kingstone.com.tw/search/key/${encodeURIComponent(isbn)}`,
     { headers: BROWSER_HEADERS },
   );
@@ -134,7 +148,7 @@ async function queryKingstone(isbn: string): Promise<ProviderPartial | null> {
 }
 
 async function queryTaaze(isbn: string): Promise<ProviderPartial | null> {
-  const res = await fetchWithTimeout(
+  const res = await fetchWithBackoff(
     `https://www.taaze.tw/rwd_searchResult.html?keyType%5B%5D=0&keyword%5B%5D=${encodeURIComponent(isbn)}`,
     { headers: BROWSER_HEADERS },
   );

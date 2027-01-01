@@ -33,10 +33,36 @@ describe('lookupBookByIsbn waterfall', () => {
     const res = await lookupBookByIsbn('9789864779284');
     expect(res.title).toBe('測試書籍');
     expect(res.source).toBe('google');
-    expect(res.lookupStatus).toBe('resolved');
+    // TW ISBN resolved only via Google Books stays pending so Taiwan bookstores / NBINet can verify later
+    expect(res.lookupStatus).toBe('pending');
     expect(res.coverUrl).toBe(
       'https://books.google.com/books/content?id=abc&printsec=frontcover&img=1&zoom=2&source=gbs_api',
     );
+  });
+
+  it('rejects non-CJK Pinyin titles from Open Library for Taiwan ISBNs while preserving cover', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce({ ok: true, json: async () => ({}) }) // Google Books miss
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({
+            'ISBN:9789573004998': {
+              title: "Wo de Fu'ermosha: Island of my dreams",
+              publishers: [{ name: 'Ren ren chu ban gu fen you xian gong si' }],
+              cover: { large: 'https://covers.openlibrary.org/b/id/999-L.jpg' },
+            },
+          }),
+        })
+        .mockResolvedValueOnce({ ok: true, json: async () => [null] }), // OpenBD miss
+    );
+
+    const res = await lookupBookByIsbn('9789573004998');
+    expect(res.title).toBeUndefined();
+    expect(res.coverUrl).toBe('https://covers.openlibrary.org/b/id/999-L.jpg');
+    expect(res.lookupStatus).toBe('pending');
   });
 
   it('backfills missing cover from Open Library when Google Books lacks imageLinks', async () => {

@@ -26,6 +26,36 @@ interface ProviderResult {
 
 const REQUEST_TIMEOUT_MS = 8000;
 
+export function isTaiwanOrHkIsbn(isbn: string): boolean {
+  return /^978(?:957|986|626|962)/.test(isbn);
+}
+
+export function hasCjkChars(text?: string): boolean {
+  return Boolean(text && /[\u4e00-\u9fff\u3040-\u30ff]/.test(text));
+}
+
+export function isRomanizedChinesePublisher(publisher?: string): boolean {
+  if (!publisher || hasCjkChars(publisher)) return false;
+  return /\b(?:chu ban|wen hua|shu ju|gong si|tu shu|shi ye|wen xue|za zhi|wen ku|ji jin)\b/i.test(
+    publisher,
+  );
+}
+
+/**
+ * Detect WorldCat / Library of Congress romanized Pinyin or machine-translated English metadata
+ * returned by Google Books / Open Library for Taiwan/HK ISBNs.
+ */
+export function isUntrustedForeignMetadataForTwBook(
+  isbn: string,
+  title?: string,
+  publisher?: string,
+): boolean {
+  if (!isTaiwanOrHkIsbn(isbn)) return false;
+  if (title && !hasCjkChars(title)) return true;
+  if (isRomanizedChinesePublisher(publisher)) return true;
+  return false;
+}
+
 async function fetchJson<T>(url: string, headers?: HeadersInit): Promise<T | null> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
@@ -236,25 +266,60 @@ export async function lookupBookByIsbn(isbn: string): Promise<LookupBookMetadata
     ? [(code: string) => queryWorkerProxy(code, workerConfig), ...directProviders]
     : directProviders;
 
+  const isTwHk = isTaiwanOrHkIsbn(isbn);
   let merged: ProviderResult | null = null;
+  let needsChineseRecheck = false;
 
   for (const query of providers) {
     const result = await query(isbn);
     if (!result) continue;
 
+    // Never accept non-CJK Pinyin/translated titles from Google Books / Open Library for TW/HK ISBNs;
+    // keep only their cover image as a bonus and mark pending so delayed retry / Actions fetch Chinese metadata.
+    const isForeignProvider = result.source === 'google' || result.source === 'openlibrary';
+    const untrustedTwTitle =
+      isForeignProvider && isTwHk && Boolean(result.title) && !hasCjkChars(result.title);
+    const untrustedTwPub =
+      isForeignProvider && isTwHk && isRomanizedChinesePublisher(result.publisher);
+
+    if (untrustedTwTitle) {
+      needsChineseRecheck = true;
+      if (result.coverUrl) {
+        if (merged === null) {
+          merged = {
+            authors: [],
+            coverUrl: result.coverUrl,
+            source: result.source,
+          };
+        } else if (!merged.coverUrl) {
+          const current: ProviderResult = merged;
+          merged = { ...current, coverUrl: result.coverUrl };
+        }
+      }
+      continue;
+    }
+
+    const sanitizedResult: ProviderResult = untrustedTwPub
+      ? { ...result, publisher: undefined }
+      : result;
+    if (untrustedTwPub || (isForeignProvider && isTwHk)) {
+      needsChineseRecheck = true;
+    }
+
     if (merged === null) {
-      merged = result;
+      merged = sanitizedResult;
     } else {
       const current: ProviderResult = merged;
       // Backfill missing fields (especially coverUrl) from fallback providers
       merged = {
         ...current,
-        title: current.title || result.title,
-        authors: current.authors?.length ? current.authors : result.authors,
-        publisher: current.publisher || result.publisher,
-        publishedDate: current.publishedDate || result.publishedDate,
-        coverUrl: current.coverUrl || result.coverUrl,
-        coverDataUrl: current.coverDataUrl || result.coverDataUrl,
+        title: current.title || sanitizedResult.title,
+        authors: current.authors?.length ? current.authors : sanitizedResult.authors,
+        publisher: current.publisher || sanitizedResult.publisher,
+        publishedDate: current.publishedDate || sanitizedResult.publishedDate,
+        coverUrl: current.coverUrl || sanitizedResult.coverUrl,
+        coverDataUrl: current.coverDataUrl || sanitizedResult.coverDataUrl,
+        source: current.title ? current.source : sanitizedResult.source,
       };
     }
 
@@ -263,19 +328,21 @@ export async function lookupBookByIsbn(isbn: string): Promise<LookupBookMetadata
     }
   }
 
+  // Try compressing CORS-friendly direct covers (e.g. OpenBD / Open Library) locally as well
+  let coverDataUrl = merged?.coverDataUrl;
+  if (!coverDataUrl && merged?.coverUrl) {
+    coverDataUrl = await fetchAndCompressCover(merged.coverUrl);
+  }
+
   if (!merged?.title) {
     return {
       isbn,
       authors: [],
+      coverUrl: sanitizeCoverUrlForStorage(merged?.coverUrl),
+      coverDataUrl,
       source: 'manual',
       lookupStatus: 'pending',
     };
-  }
-
-  // Try compressing CORS-friendly direct covers (e.g. OpenBD / Open Library) locally as well
-  let coverDataUrl = merged.coverDataUrl;
-  if (!coverDataUrl && merged.coverUrl) {
-    coverDataUrl = await fetchAndCompressCover(merged.coverUrl);
   }
 
   return {
@@ -287,7 +354,9 @@ export async function lookupBookByIsbn(isbn: string): Promise<LookupBookMetadata
     coverUrl: sanitizeCoverUrlForStorage(merged.coverUrl),
     coverDataUrl,
     source: merged.source,
-    // Mark pending if cover is still missing so Phase 3 can enrich it
-    lookupStatus: coverDataUrl || merged.coverUrl ? 'resolved' : 'pending',
+    // Keep pending when cover is missing OR when a TW/HK book fell back to Google/OpenLibrary so
+    // delayed retry / GitHub Actions can verify official Chinese bookstore / NBINet metadata.
+    lookupStatus:
+      !needsChineseRecheck && (coverDataUrl || merged.coverUrl) ? 'resolved' : 'pending',
   };
 }

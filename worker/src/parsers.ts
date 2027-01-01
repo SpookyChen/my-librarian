@@ -137,8 +137,9 @@ export function expandCoverCandidates(rawUrl?: string): string[] {
 }
 
 /**
- * Detect WorldCat / Library of Congress Hanyu Pinyin romanized metadata returned by
- * Google Books or Open Library for Taiwan/HK ISBNs (e.g. "Wei xian xin ling", "Huang guan wen hua chu ban").
+ * Detect WorldCat / Library of Congress Hanyu Pinyin romanized or machine-translated English metadata
+ * returned by Google Books or Open Library for Taiwan/HK ISBNs (e.g. "Wo de Fu'ermosha", "Wu hui",
+ * "Huang guan wen hua chu ban").
  */
 export function isRomanizedChineseMetadata(
   isbn: string,
@@ -147,13 +148,15 @@ export function isRomanizedChineseMetadata(
 ): boolean {
   if (!/^978(?:957|986|626|962)/.test(isbn)) return false;
   const hasCjk = (s?: string) => Boolean(s && /[\u4e00-\u9fff\u3040-\u30ff]/.test(s));
-  if (publisher && !hasCjk(publisher) && /\b(?:chu ban|wen hua|shu ju|gong si|tu shu|shi ye|wen xue|za zhi)\b/i.test(publisher)) {
+  if (title && !hasCjk(title)) return true;
+  if (
+    publisher &&
+    !hasCjk(publisher) &&
+    /\b(?:chu ban|wen hua|shu ju|gong si|tu shu|shi ye|wen xue|za zhi|wen ku|ji jin)\b/i.test(
+      publisher,
+    )
+  ) {
     return true;
-  }
-  if (title && !hasCjk(title)) {
-    // Common Pinyin bigrams/syllables that rarely appear together in genuine English titles
-    const pinyinSyllables = title.match(/\b(?:zhi|shi|de|yi|wen|hua|xin|ling|liu|lang|qing|cheng|zheng|ren|xiao|gei|shang|wai|xiu|lian|ying|wu|chi|xia|xiang|yue|hao|tai|po|an|shen|zhong|fan|zhui|ji|lu)\b/gi);
-    if ((pinyinSyllables?.length ?? 0) >= 2) return true;
   }
   return false;
 }
