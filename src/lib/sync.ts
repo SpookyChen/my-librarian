@@ -89,6 +89,14 @@ function contentEndpoint(config: GitHubSyncConfig, path: string): string {
   return `https://api.github.com/repos/${encodeURIComponent(config.owner)}/${encodeURIComponent(config.repo)}/contents/${encodedPath}`;
 }
 
+function blobEndpoint(config: GitHubSyncConfig, sha: string): string {
+  return `https://api.github.com/repos/${encodeURIComponent(config.owner)}/${encodeURIComponent(config.repo)}/git/blobs/${encodeURIComponent(sha)}`;
+}
+
+function treeEndpoint(config: GitHubSyncConfig): string {
+  return `https://api.github.com/repos/${encodeURIComponent(config.owner)}/${encodeURIComponent(config.repo)}/git/trees/${encodeURIComponent(config.branch)}`;
+}
+
 /** Strip local-only base64 coverDataUrl and scrub any Worker proxy API keys before writing books.json */
 function stripForRemoteJson(books: BookRecord[]): BookRecord[] {
   return books.map((book) => {
@@ -111,11 +119,64 @@ function stableBooksSignature(books: BookRecord[], deleted: Record<string, strin
 
 interface RemoteFileResponse {
   sha: string;
+  size?: number;
   content?: string;
   encoding?: string;
 }
 
-async function fetchRemoteBooksFile(
+function parseRemoteBooksJson(raw: string): { books: BookRecord[]; deleted: Record<string, string> } {
+  const parsed = JSON.parse(raw) as BooksExportPayload | BookRecord[];
+  const books = Array.isArray(parsed) ? parsed : (parsed.books ?? []);
+  const deleted = Array.isArray(parsed) ? {} : (parsed.deleted ?? {});
+  return { books, deleted };
+}
+
+async function fetchLargeFileText(config: GitHubSyncConfig, sha: string): Promise<string> {
+  // Git Blobs API supports files up to 100 MB (Contents API omits `content` above 1 MB).
+  const blobRes = await fetch(blobEndpoint(config, sha), {
+    headers: githubHeaders(config.token),
+    cache: 'no-store',
+  });
+  if (blobRes.ok) {
+    const blob = (await blobRes.json()) as { content?: string; encoding?: string };
+    if (blob.content && blob.content.trim().length > 0) {
+      return blob.encoding === 'utf-8' ? blob.content : base64ToUtf8(blob.content);
+    }
+  }
+
+  // Fallback: raw media type on Contents API (also supports up to 100 MB)
+  const rawRes = await fetch(
+    `${contentEndpoint(config, config.filePath)}?ref=${encodeURIComponent(config.branch)}`,
+    {
+      headers: githubHeaders(config.token, 'application/vnd.github.raw+json'),
+      cache: 'no-store',
+    },
+  );
+  if (rawRes.ok) {
+    const text = await rawRes.text();
+    if (text.trim().length > 0) {
+      return text;
+    }
+  }
+
+  throw new Error(
+    `GitHub 大檔讀取失敗 (blob=${blobRes.status}, raw=${rawRes.status})，已中止同步以避免覆蓋遠端資料`,
+  );
+}
+
+async function resolveFileShaFromTree(config: GitHubSyncConfig): Promise<string | null> {
+  const res = await fetch(`${treeEndpoint(config)}?recursive=1`, {
+    headers: githubHeaders(config.token),
+    cache: 'no-store',
+  });
+  if (!res.ok) return null;
+  const data = (await res.json()) as { tree?: Array<{ path?: string; sha?: string }> };
+  const normalizedTarget = config.filePath.replace(/^\/+/, '');
+  const entry = data.tree?.find((item) => item.path === normalizedTarget);
+  return entry?.sha ?? null;
+}
+
+export async function fetchRemoteBooksFile(
   config: GitHubSyncConfig,
 ): Promise<{ sha: string | null; books: BookRecord[]; deleted: Record<string, string> }> {
   const url = `${contentEndpoint(config, config.filePath)}?ref=${encodeURIComponent(config.branch)}`;
@@ -128,22 +189,40 @@ async function fetchRemoteBooksFile(
     return { sha: null, books: [], deleted: {} };
   }
 
+  // Handle GitHub 403 `too_large` for files > 1 MB by resolving SHA via Git Trees + Git Blobs API
+  if (res.status === 403) {
+    const errText = await res.text().catch(() => '');
+    if (errText.includes('too_large')) {
+      const sha = await resolveFileShaFromTree(config);
+      if (!sha) {
+        throw new Error('GitHub 檔案超過 1 MB 且無法取得檔案 SHA，已中止同步');
+      }
+      const decoded = await fetchLargeFileText(config, sha);
+      return { sha, ...parseRemoteBooksJson(decoded) };
+    }
+    throw new Error(`GitHub 讀取失敗 (403)：${errText.slice(0, 120) || res.statusText}`);
+  }
+
   if (!res.ok) {
     const text = await res.text().catch(() => '');
     throw new Error(`GitHub 讀取失敗 (${res.status})：${text.slice(0, 120) || res.statusText}`);
   }
 
   const data = (await res.json()) as RemoteFileResponse;
-  if (!data.content) {
+  if (data.content && data.content.trim().length > 0) {
+    const decoded = base64ToUtf8(data.content);
+    return { sha: data.sha, ...parseRemoteBooksJson(decoded) };
+  }
+
+  // Truly empty 0-byte file
+  if (data.size === 0) {
     return { sha: data.sha, books: [], deleted: {} };
   }
 
-  const decoded = base64ToUtf8(data.content);
-  const parsed = JSON.parse(decoded) as BooksExportPayload | BookRecord[];
-  const books = Array.isArray(parsed) ? parsed : (parsed.books ?? []);
-  const deleted = Array.isArray(parsed) ? {} : (parsed.deleted ?? {});
-
-  return { sha: data.sha, books, deleted };
+  // Files > 1 MB return `content: ""` and `encoding: "none"` on Contents API — read via Git Blobs API
+  // Never fall back to `books: []` when size > 0, or sync would overwrite remote with stale local data!
+  const decoded = await fetchLargeFileText(config, data.sha);
+  return { sha: data.sha, ...parseRemoteBooksJson(decoded) };
 }
 
 const MAX_COVERS_PER_SYNC = 20;

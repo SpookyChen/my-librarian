@@ -1,6 +1,6 @@
-import { describe, expect, it } from 'vitest';
-import type { BookRecord } from '../types/book';
-import { base64ToUtf8, mergeLibraryStates, utf8ToBase64 } from './sync';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { BookRecord, GitHubSyncConfig } from '../types/book';
+import { base64ToUtf8, fetchRemoteBooksFile, mergeLibraryStates, utf8ToBase64 } from './sync';
 import { sanitizeCoverUrlForStorage } from './cover';
 import { buildPairingUrl, parsePairingBundle, parsePairingHash } from './pairing';
 
@@ -159,5 +159,104 @@ describe('sync utilities', () => {
     expect(finalState.books.map((b) => b.isbn)).toEqual(['9780132350884', '9789861339443']);
     expect(finalState.books[0].title).toBe('Clean Code');
     expect(finalState.books[1].title).toBe('山茶花情書');
+  });
+});
+
+describe('fetchRemoteBooksFile (>1MB GitHub Contents API handling)', () => {
+  const config: GitHubSyncConfig = {
+    owner: 'SpookyChen',
+    repo: 'librarian-data',
+    branch: 'main',
+    filePath: 'books.json',
+    token: 'ghp_test',
+    autoSync: true,
+  };
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('fetches via Git Blobs API when Contents API omits content for files > 1 MB', async () => {
+    const payload = {
+      version: 1,
+      exportedAt: '2027-01-01T14:00:00.000Z',
+      books: [makeBook({ isbn: '9789572684207', title: '通靈王FLOWERS 新裝版 1' })],
+    };
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            sha: 'blobsha123',
+            size: 1_230_000,
+            encoding: 'none',
+            content: '',
+          }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            sha: 'blobsha123',
+            encoding: 'base64',
+            content: utf8ToBase64(JSON.stringify(payload)),
+          }),
+          { status: 200 },
+        ),
+      );
+
+    const result = await fetchRemoteBooksFile(config);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(String(fetchMock.mock.calls[1][0])).toContain('/git/blobs/blobsha123');
+    expect(result.sha).toBe('blobsha123');
+    expect(result.books).toHaveLength(1);
+    expect(result.books[0].title).toBe('通靈王FLOWERS 新裝版 1');
+  });
+
+  it('falls back to Git Trees + Git Blobs API on 403 too_large', async () => {
+    const payload = {
+      version: 1,
+      exportedAt: '2027-01-01T14:00:00.000Z',
+      books: [makeBook({ isbn: '9789573453611', title: 'MONSTER 怪物 1' })],
+    };
+    vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ errors: [{ code: 'too_large' }] }), { status: 403 }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ tree: [{ path: 'books.json', sha: 'treesha999' }] }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            sha: 'treesha999',
+            encoding: 'base64',
+            content: utf8ToBase64(JSON.stringify(payload)),
+          }),
+          { status: 200 },
+        ),
+      );
+
+    const result = await fetchRemoteBooksFile(config);
+    expect(result.sha).toBe('treesha999');
+    expect(result.books[0].title).toBe('MONSTER 怪物 1');
+  });
+
+  it('throws instead of returning empty books when >1MB blob & raw fallbacks fail', async () => {
+    vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ sha: 'blobsha123', size: 1_230_000, encoding: 'none', content: '' }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(new Response('server error', { status: 500 }))
+      .mockResolvedValueOnce(new Response('server error', { status: 500 }));
+
+    await expect(fetchRemoteBooksFile(config)).rejects.toThrow(/大檔讀取失敗/);
   });
 });
