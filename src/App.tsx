@@ -885,9 +885,21 @@ export function App() {
                 inputMode="numeric"
                 value={quickIsbn}
                 onChange={(e) => setQuickIsbn(e.target.value)}
-                placeholder="快速輸入 ISBN 並按 Enter（或直接用掃碼槍掃）"
-                className="w-full rounded-xl border border-slate-800 bg-slate-900 py-2.5 pl-9 pr-3 text-base text-slate-100 placeholder:text-slate-500 focus:border-amber-400 focus:outline-none sm:text-sm"
+                placeholder="快速輸入 ISBN（10/13 碼或 471）並按 Enter"
+                className="w-full rounded-xl border border-slate-800 bg-slate-900 py-2.5 pl-9 pr-11 text-base text-slate-100 placeholder:text-slate-500 focus:border-amber-400 focus:outline-none sm:text-sm"
               />
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() =>
+                  setQuickIsbn((prev) => (prev.toUpperCase().endsWith('X') ? prev : `${prev}X`))
+                }
+                title="補上 ISBN-10 檢查碼 X"
+                aria-label="補上 ISBN-10 檢查碼 X"
+                className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded-lg border border-slate-700 bg-slate-800 px-2 py-1 font-mono text-xs font-semibold text-slate-300 hover:border-amber-400/50 hover:text-amber-300 active:bg-slate-700"
+              >
+                X
+              </button>
             </div>
             <button
               type="submit"

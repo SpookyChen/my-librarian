@@ -226,17 +226,32 @@ export function ScannerModal({
         </div>
 
         <form onSubmit={handleManualSubmit} className="mx-auto flex max-w-lg items-center gap-2">
-          <input
-            type="text"
-            inputMode="numeric"
-            value={manualInput}
-            onChange={(e) => {
-              setManualInput(e.target.value);
-              if (inputError) setInputError(null);
-            }}
-            placeholder="手動輸入 ISBN-10 / ISBN-13"
-            className="h-11 min-w-0 flex-1 rounded-xl border border-slate-700 bg-slate-950 px-3 text-base text-slate-100 placeholder:text-slate-500 focus:border-amber-400 focus:outline-none sm:text-sm"
-          />
+          <div className="relative min-w-0 flex-1">
+            <input
+              type="text"
+              inputMode="numeric"
+              value={manualInput}
+              onChange={(e) => {
+                setManualInput(e.target.value);
+                if (inputError) setInputError(null);
+              }}
+              placeholder="手動輸入 ISBN-10 / ISBN-13 / 471"
+              className="h-11 w-full rounded-xl border border-slate-700 bg-slate-950 pl-3 pr-11 text-base text-slate-100 placeholder:text-slate-500 focus:border-amber-400 focus:outline-none sm:text-sm"
+            />
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
+                setManualInput((prev) => (prev.toUpperCase().endsWith('X') ? prev : `${prev}X`));
+                if (inputError) setInputError(null);
+              }}
+              title="補上 ISBN-10 檢查碼 X"
+              aria-label="補上 ISBN-10 檢查碼 X"
+              className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1 font-mono text-xs font-semibold text-slate-300 hover:border-amber-400/50 hover:text-amber-300 active:bg-slate-700"
+            >
+              X
+            </button>
+          </div>
 
           <button
             type="submit"
