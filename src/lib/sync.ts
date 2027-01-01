@@ -5,6 +5,7 @@ import {
   getAllCoverRecords,
   getAllTombstones,
   mergeLibraryStates,
+  putBook,
   putCoverDataUrl,
 } from './db';
 export { mergeLibraryStates };
@@ -145,7 +146,13 @@ async function fetchRemoteBooksFile(
   return { sha: data.sha, books, deleted };
 }
 
-/** Upload a locally-captured coverDataUrl to covers/{isbn}.webp in the Data Repo */
+const MAX_COVERS_PER_SYNC = 20;
+
+/**
+ * Upload a locally-captured coverDataUrl to covers/{isbn}.{ext} in the Data Repo.
+ * Uses a single PUT directly (instead of GET+PUT) and treats HTTP 422 ("sha wasn't supplied")
+ * as already uploaded from a previous interrupted sync so retries never make duplicate commits.
+ */
 async function uploadLocalCover(
   config: GitHubSyncConfig,
   isbn: string,
@@ -158,32 +165,33 @@ async function uploadLocalCover(
   const base64Body = match[2];
   const coverPath = `covers/${isbn}.${ext}`;
 
-  // Check if file already exists to get sha
-  let existingSha: string | undefined;
-  const checkRes = await fetch(
-    `${contentEndpoint(config, coverPath)}?ref=${encodeURIComponent(config.branch)}`,
-    { headers: githubHeaders(config.token), cache: 'no-store' },
-  );
-  if (checkRes.ok) {
-    const existing = (await checkRes.json()) as { sha?: string };
-    existingSha = existing.sha;
+  const doPut = () =>
+    fetch(contentEndpoint(config, coverPath), {
+      method: 'PUT',
+      headers: {
+        ...githubHeaders(config.token),
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        message: `chore(cover): upload ${coverPath} [skip ci]`,
+        content: base64Body,
+        branch: config.branch,
+      }),
+    });
+
+  let putRes = await doPut();
+  // Brief single retry on transient branch-head 409 race
+  if (putRes.status === 409) {
+    await new Promise((r) => setTimeout(r, 350));
+    putRes = await doPut();
   }
 
-  const putRes = await fetch(contentEndpoint(config, coverPath), {
-    method: 'PUT',
-    headers: {
-      ...githubHeaders(config.token),
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      message: `chore(cover): upload ${coverPath} [skip ci]`,
-      content: base64Body,
-      branch: config.branch,
-      ...(existingSha ? { sha: existingSha } : {}),
-    }),
-  });
+  // 201 Created / 200 OK -> uploaded; 422 -> file already exists at coverPath from an earlier sync
+  if (putRes.ok || putRes.status === 422) {
+    return coverPath;
+  }
 
-  return putRes.ok ? coverPath : null;
+  return null;
 }
 
 /** Download a private repo cover file into a local data URL so <img> works without auth headers */
@@ -282,7 +290,12 @@ async function syncWithGitHubInternal(
     remote.deleted,
   );
 
+  // Persist remote updates into local IndexedDB IMMEDIATELY so the user sees remote enrichments
+  // even if a large cover upload batch gets interrupted on mobile Safari.
+  await applySyncedState(mergedBooks, mergedDeleted);
+
   let coversSynced = 0;
+  let hasMoreCoversToUpload = false;
 
   // 0. Migrate any legacy books that stored a Worker /cover?url=... URL without local WebP yet
   for (const book of mergedBooks) {
@@ -303,17 +316,22 @@ async function syncWithGitHubInternal(
     }
   }
 
-  // 1. Upload locally-compressed covers (from Worker or camera capture) that aren't in Data Repo yet
-  // Note: Remote covers (coverPath) are fetched LAZILY per visible page via usePageCovers so syncing
-  // 1,000+ books on a new device completes in ~1-2 seconds instead of blocking on hundreds of images.
+  // 1. Upload locally-compressed covers in bounded chunks (MAX_COVERS_PER_SYNC) so books.json is
+  // never starved by a 60-book series import, and persist each book's coverPath immediately so a
+  // 409 retry or interrupted mobile session never re-uploads already-committed covers.
   for (const book of mergedBooks) {
     const cached = localCoverMap.get(book.isbn);
     if (cached?.dataUrl && !book.coverPath) {
+      if (coversSynced >= MAX_COVERS_PER_SYNC) {
+        hasMoreCoversToUpload = true;
+        break;
+      }
       const uploadedPath = await uploadLocalCover(config, book.isbn, cached.dataUrl);
       if (uploadedPath) {
         book.coverPath = uploadedPath;
         book.updatedAt = new Date().toISOString();
         await putCoverDataUrl(book.isbn, cached.dataUrl, uploadedPath);
+        await putBook(book);
         coversSynced++;
       }
     }
@@ -347,7 +365,7 @@ async function syncWithGitHubInternal(
     });
 
     if (putRes.status === 409 && attempt < 2) {
-      // Another device or GitHub Actions pushed simultaneously — retry cleanly
+      // Another device or GitHub Actions pushed simultaneously — retry cleanly (already-uploaded covers are persisted!)
       return syncWithGitHubInternal(config, attempt + 1);
     }
 
@@ -367,7 +385,7 @@ async function syncWithGitHubInternal(
     pushed,
     coversSynced,
     syncedAt,
-    hasUnpushedLocalChanges,
+    hasUnpushedLocalChanges: hasUnpushedLocalChanges || hasMoreCoversToUpload,
   };
 }
 
