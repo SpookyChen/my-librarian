@@ -4,11 +4,17 @@ import {
   needsCoverProxy,
   parseBooksComProductHtml,
   parseBooksComSearchHtml,
+  parseBooksComSearchList,
   parseEsliteResponse,
+  parseEsliteSearchList,
   parseKingstoneSearchHtml,
+  parseKingstoneSearchList,
+  parseProductDetailHtml,
   parseTaazeSearchHtml,
+  parseTaazeSearchList,
   sniffImageContentType,
   type WorkerBookMetadata,
+  type WorkerSeriesSearchItem,
 } from './parsers';
 
 export interface Env {
@@ -465,6 +471,185 @@ async function handleCoverProxy(targetUrl: string, env: Env): Promise<Response> 
   });
 }
 
+function wrapCoverUrl(rawUrl: string | undefined, workerOrigin: string, env: Env): string | undefined {
+  if (!rawUrl) return undefined;
+  if (!needsCoverProxy(rawUrl)) return rawUrl;
+  const keyParam = env.API_KEY ? `&key=${encodeURIComponent(env.API_KEY)}` : '';
+  return `${workerOrigin}/cover?url=${encodeURIComponent(rawUrl)}${keyParam}`;
+}
+
+type SearchSource = 'eslite' | 'books.com.tw' | 'kingstone' | 'taaze';
+
+async function searchSingleSource(
+  source: SearchSource,
+  query: string,
+  page: number,
+): Promise<{ items: WorkerSeriesSearchItem[]; hasMore: boolean }> {
+  if (source === 'eslite') {
+    const size = 60;
+    const start = (page - 1) * size;
+    const res = await fetchWithTimeout(
+      `https://athena.eslite.com/api/v2/search?q=${encodeURIComponent(query)}&size=${size}&start=${start}`,
+      { headers: BROWSER_HEADERS },
+    );
+    if (!res?.ok) return { items: [], hasMore: false };
+    try {
+      const { items, total } = parseEsliteSearchList(await res.json());
+      return { items, hasMore: start + size < total && items.length > 0 };
+    } catch {
+      return { items: [], hasMore: false };
+    }
+  }
+
+  if (source === 'books.com.tw') {
+    const res = await fetchWithTimeout(
+      `https://search.books.com.tw/search/query/key/${encodeURIComponent(query)}/cat/BKA/page/${page}`,
+      { headers: BROWSER_HEADERS },
+    );
+    if (!res?.ok) return { items: [], hasMore: false };
+    const html = await res.text();
+    const items = parseBooksComSearchList(html);
+    const hasMore = items.length > 0 && html.includes(`/page/${page + 1}`);
+    return { items, hasMore };
+  }
+
+  if (source === 'kingstone') {
+    const res = await fetchWithTimeout(
+      `https://www.kingstone.com.tw/search/key/${encodeURIComponent(query)}/zone/book/page/${page}`,
+      { headers: BROWSER_HEADERS },
+    );
+    if (!res?.ok) return { items: [], hasMore: false };
+    const html = await res.text();
+    const items = parseKingstoneSearchList(html);
+    const hasMore = items.length > 0 && html.includes(`/page/${page + 1}`);
+    return { items, hasMore };
+  }
+
+  // TAAZE (title search, books only via prodKind=0)
+  const res = await fetchWithTimeout(
+    `https://www.taaze.tw/rwd_searchResult.html?keyType%5B%5D=1&keyword%5B%5D=${encodeURIComponent(query)}&prodKind=0&nowPage=${page}`,
+    { headers: BROWSER_HEADERS },
+  );
+  if (!res?.ok) return { items: [], hasMore: false };
+  const html = await res.text();
+  const items = parseTaazeSearchList(html);
+  const hasMore = items.length > 0 && html.includes(`nowPage=${page + 1}`);
+  return { items, hasMore };
+}
+
+async function handleSeriesSearch(
+  rawQuery: string,
+  rawSource: string,
+  rawPage: string,
+  workerOrigin: string,
+  env: Env,
+): Promise<Response> {
+  const query = rawQuery.trim();
+  if (!query || query.length > 100) {
+    return jsonResponse({ error: 'Invalid search query' }, env, 400);
+  }
+
+  const page = Math.min(10, Math.max(1, Number.parseInt(rawPage || '1', 10) || 1));
+
+  const sourceMap: Record<string, SearchSource[]> = {
+    auto: ['eslite', 'books.com.tw', 'kingstone', 'taaze'],
+    eslite: ['eslite'],
+    books: ['books.com.tw'],
+    'books.com.tw': ['books.com.tw'],
+    kingstone: ['kingstone'],
+    taaze: ['taaze'],
+  };
+  const order = sourceMap[rawSource.toLowerCase()] ?? sourceMap.auto;
+  const triedSources: SearchSource[] = [];
+
+  for (const src of order) {
+    triedSources.push(src);
+    const { items, hasMore } = await searchSingleSource(src, query, page);
+    if (items.length > 0) {
+      return jsonResponse(
+        {
+          query,
+          source: src,
+          triedSources,
+          page,
+          hasMore,
+          items: items.map((item) => ({
+            ...item,
+            rawCoverUrl: item.coverUrl,
+            coverUrl: wrapCoverUrl(item.coverUrl, workerOrigin, env),
+          })),
+        },
+        env,
+        200,
+        { 'Cache-Control': 'public, max-age=600' },
+      );
+    }
+  }
+
+  return jsonResponse(
+    {
+      query,
+      source: order[0],
+      triedSources,
+      page,
+      hasMore: false,
+      items: [],
+    },
+    env,
+    200,
+    { 'Cache-Control': 'public, max-age=120' },
+  );
+}
+
+async function handleProductDetail(
+  rawSource: string,
+  rawId: string,
+  workerOrigin: string,
+  env: Env,
+): Promise<Response> {
+  const source = rawSource === 'books' ? 'books.com.tw' : rawSource;
+  if (source !== 'books.com.tw' && source !== 'kingstone' && source !== 'taaze') {
+    return jsonResponse({ error: 'Invalid source' }, env, 400);
+  }
+  const id = rawId.trim();
+  if (!/^[0-9A-Za-z_-]{4,24}$/.test(id)) {
+    return jsonResponse({ error: 'Invalid product id' }, env, 400);
+  }
+
+  const targetUrl =
+    source === 'books.com.tw'
+      ? `https://www.books.com.tw/products/${id}`
+      : source === 'kingstone'
+        ? `https://www.kingstone.com.tw/basic/${id}/`
+        : `https://www.taaze.tw/products/${id}.html`;
+
+  const res = await fetchWithTimeout(targetUrl, {
+    headers: { ...BROWSER_HEADERS, Referer: refererForUrl(targetUrl) || '' },
+  });
+  if (!res?.ok) {
+    return jsonResponse({ found: false, source, id }, env, 200);
+  }
+
+  const parsed = parseProductDetailHtml(source, await res.text());
+  return jsonResponse(
+    {
+      found: Boolean(parsed.isbn),
+      source,
+      id,
+      isbn: parsed.isbn,
+      title: parsed.title,
+      authors: parsed.authors,
+      publisher: parsed.publisher,
+      publishedDate: parsed.publishedDate,
+      rawCoverUrl: parsed.coverUrl,
+      coverUrl: wrapCoverUrl(parsed.coverUrl, workerOrigin, env),
+    },
+    env,
+    200,
+    { 'Cache-Control': 'public, max-age=86400' },
+  );
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     if (request.method === 'OPTIONS') {
@@ -495,6 +680,19 @@ export default {
     if (url.pathname === '/lookup') {
       const isbn = (url.searchParams.get('isbn') || '').replace(/[^0-9]/g, '');
       return handleLookup(isbn, url.origin, env);
+    }
+
+    if (url.pathname === '/search') {
+      const q = url.searchParams.get('q') || '';
+      const source = url.searchParams.get('source') || 'auto';
+      const page = url.searchParams.get('page') || '1';
+      return handleSeriesSearch(q, source, page, url.origin, env);
+    }
+
+    if (url.pathname === '/product') {
+      const source = url.searchParams.get('source') || '';
+      const id = url.searchParams.get('id') || '';
+      return handleProductDetail(source, id, url.origin, env);
     }
 
     if (url.pathname === '/cover') {

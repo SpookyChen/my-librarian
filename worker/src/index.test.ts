@@ -4,9 +4,14 @@ import {
   isAllowedCoverUrl,
   parseBooksComProductHtml,
   parseBooksComSearchHtml,
+  parseBooksComSearchList,
   parseEsliteResponse,
+  parseEsliteSearchList,
   parseKingstoneSearchHtml,
+  parseKingstoneSearchList,
+  parseProductDetailHtml,
   parseTaazeSearchHtml,
+  parseTaazeSearchList,
   sniffImageContentType,
 } from './parsers';
 import worker from './index';
@@ -177,5 +182,88 @@ describe('worker parsers & security', () => {
       {},
     );
     expect(badCode.status).toBe(400);
+
+    // Rejects invalid /search and /product parameters cleanly
+    const badSearch = await worker.fetch(new Request('https://worker.example.dev/search?q='), {});
+    expect(badSearch.status).toBe(400);
+    const badProduct = await worker.fetch(
+      new Request('https://worker.example.dev/product?source=evil&id=12345'),
+      {},
+    );
+    expect(badProduct.status).toBe(400);
+  });
+
+  it('parses series search lists and product detail ISBNs across bookstores', () => {
+    const esliteList = parseEsliteSearchList({
+      hits: {
+        found: 2,
+        hit: [
+          {
+            fields: {
+              isbn: '9786264150187',
+              name: '偕雲前往北北西 7',
+              author: ['入江亞季'],
+              manufacturer: ['台灣角川'],
+              manufacturer_date: '12/19/2024 00:00:00',
+              product_photo_url: '/upload/a.jpg',
+            },
+          },
+          {
+            fields: {
+              isbn: '9786264150187',
+              name: '【電子書】偕雲前往北北西 7',
+            },
+          },
+        ],
+      },
+    });
+    expect(esliteList.items).toHaveLength(1);
+    expect(esliteList.items[0].isbn).toBe('9786264150187');
+
+    const ksList = parseKingstoneSearchList(`
+      <li class="displayunit">
+        <a href="/basic/2019461376232/">img</a>
+        <img src="https://assets.kingstone.com.tw/prodassets/abc.webp" />
+        <h3 class="pdnamebox"><a href="/basic/2019461376232/">偕雲前往北北西(７)</a></h3>
+        <div class="author">入江亞季 著 台灣角川 出版</div>
+      </li>
+      <li class="displayunit">
+        <a href="/basic/9999999999999/">img</a>
+        <h3 class="pdnamebox"><a href="/basic/9999999999999/">【電子書】偕雲前往北北西(７)</a></h3>
+      </li>
+    `);
+    expect(ksList).toHaveLength(1);
+    expect(ksList[0].sourceProductId).toBe('2019461376232');
+    expect(ksList[0].coverUrl).toBe('https://assets.kingstone.com.tw/prodassets/abc.jpg');
+
+    const ksDetail = parseProductDetailHtml(
+      'kingstone',
+      `<meta name="description" content="ISBN: 9786264150187"><li><span>出版日：</span>2024/12/19</li>`,
+    );
+    expect(ksDetail.isbn).toBe('9786264150187');
+    expect(ksDetail.publishedDate).toBe('2024-12-19');
+
+    const booksList = parseBooksComSearchList(`
+      <a href="//search.books.com.tw/redirect/move/key/x/item/0010886126/page/1" title="測試系列 1"></a>
+      <p>作者：<a rel="go_author">作者甲</a> 出版社：<a rel="mid_publish">測試社</a> 出版日期：2024-05-01</p>
+    `);
+    expect(booksList).toHaveLength(1);
+    expect(booksList[0].sourceProductId).toBe('0010886126');
+
+    const taazeList = parseTaazeSearchList(`
+      <div data-TITLE_MAIN='偕雲前往北北西（2） (二手書)' data-PUBNM_MAIN='台灣角川'>
+        <div data-bg_url='//media.taaze.tw/showLargeImage.html?sc=11100861035'></div>
+        <div class='pubDate'>出版日期：2019-06-20</div>
+      </div>
+    `);
+    expect(taazeList).toHaveLength(1);
+    expect(taazeList[0].sourceProductId).toBe('11100861035');
+    expect(taazeList[0].title).toBe('偕雲前往北北西（2）');
+
+    const taazeDetail = parseProductDetailHtml(
+      'taaze',
+      `<meta property="book:isbn" content="9789575646370"/>`,
+    );
+    expect(taazeDetail.isbn).toBe('9789575646370');
   });
 });

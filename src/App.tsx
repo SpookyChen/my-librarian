@@ -10,6 +10,7 @@ import {
   Keyboard,
   LayoutGrid,
   LayoutList,
+  LibraryBig,
   List,
   Loader2,
   Plus,
@@ -54,6 +55,7 @@ import { useHidScanner } from './hooks/useHidScanner';
 import { usePageCovers } from './hooks/usePageCovers';
 import { ScannerModal } from './components/ScannerModal';
 import { QrPairScannerModal } from './components/QrPairScannerModal';
+import { SeriesImportModal } from './components/SeriesImportModal';
 import { BookCard } from './components/BookCard';
 import { BookCompactRow } from './components/BookCompactRow';
 import { PaginationBar } from './components/PaginationBar';
@@ -139,6 +141,7 @@ export function App() {
   const [retryingPending, setRetryingPending] = useState(false);
   const [pendingPairBundle, setPendingPairBundle] = useState<PairingBundle | null>(null);
   const [pairScannerOpen, setPairScannerOpen] = useState(false);
+  const [seriesModalOpen, setSeriesModalOpen] = useState(false);
 
   // Scanner state
   const [scannerOpen, setScannerOpen] = useState(false);
@@ -623,7 +626,8 @@ export function App() {
 
   // Global USB / Bluetooth HID barcode scanner listener
   useHidScanner({
-    enabled: !formOpen && !syncSettingsOpen && !pendingPairBundle && !pairScannerOpen,
+    enabled:
+      !formOpen && !syncSettingsOpen && !pendingPairBundle && !pairScannerOpen && !seriesModalOpen,
     onDetect: (isbn) => {
       void handleIsbnDetected(isbn, false);
     },
@@ -876,6 +880,16 @@ export function App() {
               onChange={handleImportFile}
               className="hidden"
             />
+
+            <button
+              type="button"
+              onClick={() => setSeriesModalOpen(true)}
+              title="搜尋並批次建立整套系列書籍"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-amber-400/35 bg-amber-400/10 px-3 py-2 text-xs font-medium text-amber-200 hover:bg-amber-400/20"
+            >
+              <LibraryBig className="h-4 w-4 text-amber-300" />
+              <span>建立系列</span>
+            </button>
 
             <button
               type="button"
@@ -1273,6 +1287,28 @@ export function App() {
         onPaired={(bundle) => {
           setPairScannerOpen(false);
           setPendingPairBundle(bundle);
+        }}
+      />
+
+      <SeriesImportModal
+        open={seriesModalOpen}
+        existingBooks={books}
+        workerConfig={workerConfig}
+        onClose={() => setSeriesModalOpen(false)}
+        onOpenSettings={() => setSyncSettingsOpen(true)}
+        onImported={async ({ added, skippedDuplicate, skippedNoIsbn }) => {
+          await reloadBooks();
+          if (added > 0) {
+            scheduleAutoSync(syncConfig);
+          }
+          const notes: string[] = [];
+          if (skippedDuplicate > 0) notes.push(`略過 ${skippedDuplicate} 本已在書庫`);
+          if (skippedNoIsbn > 0) notes.push(`${skippedNoIsbn} 本無有效 ISBN`);
+          const suffix = notes.length > 0 ? `（${notes.join('、')}）` : '';
+          showToast(
+            added > 0 ? 'success' : 'info',
+            added > 0 ? `已批次建立 ${added} 本書籍${suffix}` : `未新增書籍${suffix}`,
+          );
         }}
       />
 

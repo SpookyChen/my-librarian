@@ -8,6 +8,18 @@ export interface WorkerBookMetadata {
   source: 'eslite' | 'books.com.tw' | 'kingstone' | 'taaze' | 'openbd' | 'google' | 'openlibrary';
 }
 
+export interface WorkerSeriesSearchItem {
+  id: string;
+  source: 'eslite' | 'books.com.tw' | 'kingstone' | 'taaze';
+  sourceProductId?: string;
+  isbn?: string;
+  title: string;
+  authors: string[];
+  publisher?: string;
+  publishedDate?: string;
+  coverUrl?: string;
+}
+
 export const ALLOWED_COVER_HOSTS = new Set([
   'im1.book.com.tw',
   'im2.book.com.tw',
@@ -374,5 +386,326 @@ export function parseTaazeSearchHtml(html: string): Omit<WorkerBookMetadata, 'is
     publishedDate,
     coverUrl,
     source: 'taaze',
+  };
+}
+
+function normalizeBookCode(raw?: unknown): string | undefined {
+  if (typeof raw !== 'string' && typeof raw !== 'number') return undefined;
+  const cleaned = String(raw).replace(/[^0-9]/g, '');
+  return /^(?:97[89]|471)\d{10}$/.test(cleaned) ? cleaned : undefined;
+}
+
+function isEbookTitle(title: string): boolean {
+  return /(?:【電子書】|\[電子書\]|（電子書）|\(電子書\)|電子書\s*$)/i.test(title);
+}
+
+/**
+ * Parse multiple books from Eslite v2 search API response for series selection.
+ */
+export function parseEsliteSearchList(data: unknown): {
+  items: WorkerSeriesSearchItem[];
+  total: number;
+} {
+  const hitsObj = (
+    data as {
+      hits?: {
+        found?: number;
+        hit?: Array<{ id?: string; fields?: Record<string, unknown> }>;
+      };
+    }
+  )?.hits;
+  const hits = Array.isArray(hitsObj?.hit) ? hitsObj.hit : [];
+  const total = typeof hitsObj?.found === 'number' ? hitsObj.found : hits.length;
+
+  const items: WorkerSeriesSearchItem[] = [];
+  const seen = new Set<string>();
+
+  for (const h of hits) {
+    const f = h?.fields;
+    if (!f || typeof f.name !== 'string') continue;
+    const title = f.name.trim();
+    if (!title || isEbookTitle(title)) continue;
+
+    const isbn = normalizeBookCode(f.isbn) ?? normalizeBookCode(f.ean);
+    if (!isbn) continue;
+    if (seen.has(isbn)) continue;
+    seen.add(isbn);
+
+    const authors = Array.isArray(f.author)
+      ? f.author.map((a) => String(a).trim()).filter(Boolean)
+      : [];
+    const publisher = Array.isArray(f.manufacturer)
+      ? f.manufacturer.map((m) => String(m).trim()).find(Boolean)
+      : undefined;
+    const photo = typeof f.product_photo_url === 'string' ? f.product_photo_url : undefined;
+    const coverUrl = photo
+      ? photo.startsWith('http')
+        ? photo
+        : `https://s.eslite.com${photo}`
+      : undefined;
+
+    items.push({
+      id: `eslite:${isbn}`,
+      source: 'eslite',
+      isbn,
+      title,
+      authors,
+      publisher,
+      publishedDate: formatSlashDate(
+        typeof f.manufacturer_date === 'string' ? f.manufacturer_date : undefined,
+      ),
+      coverUrl,
+    });
+  }
+
+  return { items, total };
+}
+
+/**
+ * Parse multiple book cards from Books.com.tw search HTML for series selection.
+ */
+export function parseBooksComSearchList(html: string): WorkerSeriesSearchItem[] {
+  const items: WorkerSeriesSearchItem[] = [];
+  const seenIds = new Set<string>();
+
+  const cardRegex = /redirect\/move\/key\/[^"']+\/item\/([0-9A-Za-z]+)/gi;
+  let match: RegExpExecArray | null;
+  while ((match = cardRegex.exec(html)) !== null) {
+    const itemId = match[1];
+    if (!itemId || seenIds.has(itemId)) continue;
+    seenIds.add(itemId);
+
+    const scope = html.slice(Math.max(0, match.index - 1000), match.index + 2600);
+    const titleRegex = new RegExp(
+      `href=["'][^"']*\\/item\\/${itemId}[^"']*["'][^>]*title=["']([^"']+)["']`,
+      'i',
+    );
+    const titleRaw = scope.match(titleRegex)?.[1] ?? html.match(titleRegex)?.[1];
+    const title = titleRaw ? decodeHtmlEntities(titleRaw).trim() : '';
+    if (!title || isEbookTitle(title)) continue;
+
+    let coverUrl: string | undefined;
+    const imgMatch = scope.match(
+      /(?:data-src|src)=["'](https?:\/\/im\d*\.book\.com\.tw\/image\/getImage\?[^"']+)["']/i,
+    );
+    if (imgMatch?.[1]) {
+      coverUrl = decodeHtmlEntities(imgMatch[1])
+        .replace(/([?&])w=\d+/i, '$1w=360')
+        .replace(/&h=\d+/i, '');
+    } else if (/^\d{10}$/.test(itemId)) {
+      const direct = `https://www.books.com.tw/img/${itemId.slice(0, 3)}/${itemId.slice(3, 6)}/${itemId.slice(6, 8)}/${itemId}.jpg`;
+      coverUrl = `https://im1.book.com.tw/image/getImage?i=${encodeURIComponent(direct)}&w=360`;
+    }
+
+    const authors = [
+      ...scope.matchAll(/<a[^>]*rel=["']go_author["'][^>]*>([^<]+)<\/a>/gi),
+    ]
+      .map((m) => decodeHtmlEntities(m[1]).trim())
+      .filter(Boolean);
+
+    const publisherRaw =
+      scope.match(/<a[^>]*rel=["']mid_publish["'][^>]*>([^<]+)<\/a>/i)?.[1] ??
+      scope.match(/出版社[：:]\s*(?:<[^>]+>\s*)*([^<\s,，]+)/i)?.[1];
+    const publisher = publisherRaw ? decodeHtmlEntities(publisherRaw).trim() : undefined;
+
+    const dateRaw =
+      scope.match(/出版日期[：:]\s*(?:<[^>]+>\s*)*(\d{4}[-/.]\d{1,2}[-/.]\d{1,2})/i)?.[1] ??
+      scope.match(/class=["'][^"']*list-date[^"']*["'][^>]*>[\s\S]*?(\d{4}[-/.]\d{1,2}[-/.]\d{1,2})/i)?.[1];
+
+    items.push({
+      id: `books:${itemId}`,
+      source: 'books.com.tw',
+      sourceProductId: itemId,
+      title,
+      authors: [...new Set(authors)],
+      publisher,
+      publishedDate: normalizeYmdDate(dateRaw),
+      coverUrl,
+    });
+  }
+
+  return items;
+}
+
+/**
+ * Parse multiple physical book cards from Kingstone book-zone search HTML.
+ */
+export function parseKingstoneSearchList(html: string): WorkerSeriesSearchItem[] {
+  if (html.includes('searchresultnofield resultno') || html.includes('找不到與')) {
+    return [];
+  }
+
+  const cardMatches = [
+    ...html.matchAll(/<li[^>]*class="[^"]*displayunit[^"]*"[^>]*>([\s\S]*?)<\/li>/gi),
+  ];
+  const items: WorkerSeriesSearchItem[] = [];
+  const seenIds = new Set<string>();
+
+  for (const match of cardMatches) {
+    const scope = match[1];
+    const titleRaw =
+      scope.match(/class="pdnamebox"[^>]*>[\s\S]*?<a[^>]*>([^<]+)</i)?.[1] ??
+      scope.match(/data-name="([^"]+)"/i)?.[1];
+    if (!titleRaw) continue;
+    const title = decodeHtmlEntities(titleRaw).trim();
+    if (!title || isEbookTitle(title)) continue;
+
+    const prodId = scope.match(/href="\/basic\/([0-9A-Za-z]+)/i)?.[1];
+    if (!prodId || seenIds.has(prodId)) continue;
+    seenIds.add(prodId);
+
+    // Prefer .jpg over .webp because Kingstone S3 frequently 403s .webp
+    const jpgMatch = scope.match(
+      /(https?:\/\/(?:assets|cdn)\.kingstone\.com\.tw\/(?:prodassets|book\/images\/product)\/[^"'\s)]+\.jpg(?:\?[^"'\s)]*)?)/i,
+    );
+    const anyImgMatch = scope.match(
+      /(https?:\/\/(?:assets|cdn)\.kingstone\.com\.tw\/(?:prodassets|book\/images\/product)\/[^"'\s)]+)/i,
+    );
+    let coverUrl = (jpgMatch?.[1] ?? anyImgMatch?.[1])
+      ? decodeHtmlEntities((jpgMatch?.[1] ?? anyImgMatch?.[1])!)
+      : undefined;
+    if (coverUrl && /\.webp(\?|$)/i.test(coverUrl)) {
+      coverUrl = coverUrl.replace(/\.webp(\?|$)/i, '.jpg$1');
+    }
+
+    const authorBlock = scope
+      .match(/class="author"[^>]*>([\s\S]*?)<\/div>/i)?.[1]
+      ?.replace(/<[^>]+>/g, ' ')
+      .replace(/&nbsp;/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    const authorMatch = authorBlock?.match(/^(.+?)\s*著/);
+    const pubMatch = authorBlock?.match(/著\s*(.+?)\s*出版/);
+
+    items.push({
+      id: `kingstone:${prodId}`,
+      source: 'kingstone',
+      sourceProductId: prodId,
+      title,
+      authors: authorMatch?.[1] ? [authorMatch[1].trim()] : [],
+      publisher: pubMatch?.[1]?.trim(),
+      coverUrl,
+    });
+  }
+
+  return items;
+}
+
+/**
+ * Parse multiple books from TAAZE search HTML (deduplicating new/used listings by product ID).
+ */
+export function parseTaazeSearchList(html: string): WorkerSeriesSearchItem[] {
+  const matches = [...html.matchAll(/data-TITLE_MAIN=['"]([^'"]+)['"]/gi)];
+  const items: WorkerSeriesSearchItem[] = [];
+  const seenIds = new Set<string>();
+
+  for (const m of matches) {
+    const rawTitle = decodeHtmlEntities(m[1]).trim();
+    if (!rawTitle || isEbookTitle(rawTitle)) continue;
+
+    const title = rawTitle.replace(/\s*[\(（](?:二手書|電子書)[\)）]\s*$/u, '').trim();
+    if (!title) continue;
+
+    const startIdx = m.index ?? 0;
+    const scope = html.slice(startIdx, startIdx + 2800);
+
+    const scId =
+      scope.match(/showLargeImage\.html\?sc=(\d+)/i)?.[1] ??
+      scope.match(/hide_org_prod_Id\d*["'][^>]*value=["'](\d+)["']/i)?.[1];
+    if (!scId || seenIds.has(scId)) continue;
+    seenIds.add(scId);
+
+    const pubMatch = scope.match(/data-PUBNM_MAIN=['"]([^'"]+)['"]/i);
+    const publisher = pubMatch?.[1] ? decodeHtmlEntities(pubMatch[1]).trim() : undefined;
+
+    const authorBlock = scope.match(/<div[^>]*class=['"]author['"][^>]*>([\s\S]*?)<\/div>/i)?.[1];
+    const authors = authorBlock
+      ? [...authorBlock.matchAll(/<a[^>]*>([^<]+)<\/a>/gi)]
+          .map((a) => decodeHtmlEntities(a[1]).trim())
+          .filter(Boolean)
+      : [];
+
+    const pubDateMatch = scope.match(
+      /<div[^>]*class=['"]pubDate['"][^>]*>[^0-9]*(\d{4}[-/.]\d{1,2}[-/.]\d{1,2})/i,
+    );
+
+    items.push({
+      id: `taaze:${scId}`,
+      source: 'taaze',
+      sourceProductId: scId,
+      title,
+      authors,
+      publisher: publisher && publisher !== 'N/A' ? publisher : undefined,
+      publishedDate: normalizeYmdDate(pubDateMatch?.[1]),
+      coverUrl: `https://media.taaze.tw/showLargeImage.html?sc=${scId}&width=400&height=540`,
+    });
+  }
+
+  return items;
+}
+
+/**
+ * Parse ISBN and metadata from a Books.com.tw, Kingstone, or TAAZE product detail page.
+ */
+export function parseProductDetailHtml(
+  source: 'books.com.tw' | 'kingstone' | 'taaze',
+  html: string,
+): {
+  isbn?: string;
+  title?: string;
+  authors?: string[];
+  publisher?: string;
+  publishedDate?: string;
+  coverUrl?: string;
+} {
+  if (source === 'books.com.tw') {
+    const base = parseBooksComProductHtml(html);
+    const isbnRaw =
+      html.match(/"isbn"\s*:\s*"([0-9-]{10,17})"/i)?.[1] ??
+      html.match(/ISBN[：:\s]*(?:<[^>]+>\s*)*([0-9-]{10,17})/i)?.[1];
+    return {
+      ...base,
+      isbn: normalizeBookCode(isbnRaw),
+    };
+  }
+
+  if (source === 'kingstone') {
+    const isbnRaw =
+      html.match(/ISBN[：:\s]*(?:<[^>]+>\s*)*([0-9-]{10,17})/i)?.[1] ??
+      html.match(/EAN[：:\s]*(?:<[^>]+>\s*)*([0-9-]{10,17})/i)?.[1];
+    const dateRaw = html.match(
+      /出版日[期]?[：:]\s*(?:<[^>]+>\s*)*(\d{4}[-/.]\d{1,2}[-/.]\d{1,2})/i,
+    )?.[1];
+    const ogTitle = html.match(/property=["']og:title["'][^>]*content=["']([^"']+)["']/i)?.[1];
+    const title = ogTitle
+      ? decodeHtmlEntities(ogTitle)
+          .replace(/[-－|｜]\s*金石堂.*$/, '')
+          .trim()
+      : undefined;
+    const ogImage = html.match(/property=["']og:image["'][^>]*content=["']([^"']+)["']/i)?.[1];
+    let coverUrl = ogImage ? decodeHtmlEntities(ogImage) : undefined;
+    if (coverUrl && /\.webp(\?|$)/i.test(coverUrl)) {
+      coverUrl = coverUrl.replace(/\.webp(\?|$)/i, '.jpg$1');
+    }
+
+    return {
+      isbn: normalizeBookCode(isbnRaw),
+      title,
+      publishedDate: normalizeYmdDate(dateRaw),
+      coverUrl,
+    };
+  }
+
+  // TAAZE product page
+  const isbnRaw =
+    html.match(/property=["']book:isbn["'][^>]*content=["']([0-9-]{10,17})["']/i)?.[1] ??
+    html.match(/ISBN[^0-9]{0,20}((?:97[89]|471)\d{10})/i)?.[1];
+  const dateRaw = html.match(
+    /出版日期[：:]\s*(?:<[^>]+>\s*)*(\d{4}[-/.]\d{1,2}[-/.]\d{1,2})/i,
+  )?.[1];
+  return {
+    isbn: normalizeBookCode(isbnRaw),
+    publishedDate: normalizeYmdDate(dateRaw),
   };
 }
