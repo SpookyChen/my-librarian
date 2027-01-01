@@ -888,7 +888,7 @@ export function App() {
               className="inline-flex items-center gap-1.5 rounded-xl border border-amber-400/35 bg-amber-400/10 px-3 py-2 text-xs font-medium text-amber-200 hover:bg-amber-400/20"
             >
               <LibraryBig className="h-4 w-4 text-amber-300" />
-              <span>建立系列</span>
+              <span>+系列</span>
             </button>
 
             <button

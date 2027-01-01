@@ -341,7 +341,7 @@ export function SeriesImportModal({
         >
           <div className="flex items-center gap-2">
             <LibraryBig className="h-5 w-5 text-amber-400" />
-            <h2 className="text-base font-semibold text-slate-100">建立系列（批次加入套書）</h2>
+            <h2 className="text-base font-semibold text-slate-100">+系列（批次加入套書）</h2>
           </div>
           <button
             type="button"
@@ -359,7 +359,7 @@ export function SeriesImportModal({
           <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 text-center">
             <LibraryBig className="h-10 w-10 text-amber-400/70" />
             <p className="text-sm font-medium text-slate-200">
-              「建立系列」需要透過 Cloudflare Worker 查詢書店書單
+              「+系列」需要透過 Cloudflare Worker 查詢書店書單
             </p>
             <p className="max-w-sm text-xs leading-relaxed text-slate-400">
               請先在「雲端同步」設定 Worker 網址與 API Key，即可一次搜尋並勾選整套系列書籍建檔。
