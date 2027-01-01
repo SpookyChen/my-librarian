@@ -209,18 +209,105 @@ export async function getAllTombstones(): Promise<Record<string, string>> {
   return map;
 }
 
+/**
+ * Pure two-way merge of local and remote libraries respecting deletion tombstones and manual locks.
+ */
+export function mergeLibraryStates(
+  localBooks: BookRecord[],
+  localDeleted: Record<string, string>,
+  remoteBooks: BookRecord[],
+  remoteDeleted: Record<string, string>,
+): { books: BookRecord[]; deleted: Record<string, string> } {
+  const localMap = new Map(localBooks.map((b) => [b.isbn, b]));
+  const remoteMap = new Map(remoteBooks.map((b) => [b.isbn, b]));
+
+  const allIsbns = new Set([
+    ...localMap.keys(),
+    ...remoteMap.keys(),
+    ...Object.keys(localDeleted),
+    ...Object.keys(remoteDeleted),
+  ]);
+
+  const mergedBooks: BookRecord[] = [];
+  const mergedDeleted: Record<string, string> = {};
+
+  for (const isbn of allIsbns) {
+    const localBook = localMap.get(isbn);
+    const remoteBook = remoteMap.get(isbn);
+    const delLocal = localDeleted[isbn];
+    const delRemote = remoteDeleted[isbn];
+    const latestDelete =
+      delLocal && delRemote ? (delLocal > delRemote ? delLocal : delRemote) : (delLocal ?? delRemote);
+
+    const candidate =
+      localBook && remoteBook
+        ? mergeBookRecords(localBook, remoteBook)
+        : (localBook ?? remoteBook);
+
+    if (latestDelete && (!candidate || latestDelete > candidate.updatedAt)) {
+      mergedDeleted[isbn] = latestDelete;
+    } else if (candidate) {
+      mergedBooks.push(candidate);
+    }
+  }
+
+  // Deterministic ISBN ordering keeps git diffs minimal & readable
+  mergedBooks.sort((a, b) => a.isbn.localeCompare(b.isbn));
+  return { books: mergedBooks, deleted: mergedDeleted };
+}
+
+/**
+ * Atomically merge synced remote state into the CURRENT live IndexedDB inside one readwrite
+ * transaction so books scanned or edited while network sync was in flight are NEVER wiped out.
+ * Returns whether live IndexedDB contained newer local mutations that need a follow-up sync.
+ */
 export async function applySyncedState(
   books: BookRecord[],
   deleted: Record<string, string>,
-): Promise<void> {
+): Promise<{ hasUnpushedLocalChanges: boolean }> {
   const db = await getDb();
   const tx = db.transaction(['books', 'tombstones', 'covers'], 'readwrite');
   const bookStore = tx.objectStore('books');
   const tombStore = tx.objectStore('tombstones');
   const coverStore = tx.objectStore('covers');
 
+  // Read live DB state inside the same atomic transaction to preserve mid-sync scans/edits/deletes
+  const [liveBooks, liveTombRows] = await Promise.all([bookStore.getAll(), tombStore.getAll()]);
+  const liveDeleted: Record<string, string> = {};
+  for (const row of liveTombRows) {
+    liveDeleted[row.isbn] = row.deletedAt;
+  }
+
+  const { books: finalBooks, deleted: finalDeleted } = mergeLibraryStates(
+    liveBooks,
+    liveDeleted,
+    books,
+    deleted,
+  );
+
+  // Detect if live DB had any mid-sync addition, newer update, or deletion not yet in synced snapshot
+  const syncedBookMap = new Map(books.map((b) => [b.isbn, b]));
+  let hasUnpushedLocalChanges = finalBooks.length !== books.length;
+  if (!hasUnpushedLocalChanges) {
+    for (const fb of finalBooks) {
+      const sb = syncedBookMap.get(fb.isbn);
+      if (!sb || fb.updatedAt > sb.updatedAt) {
+        hasUnpushedLocalChanges = true;
+        break;
+      }
+    }
+  }
+  if (!hasUnpushedLocalChanges) {
+    for (const [isbn, delAt] of Object.entries(finalDeleted)) {
+      if (!deleted[isbn] || delAt > deleted[isbn]) {
+        hasUnpushedLocalChanges = true;
+        break;
+      }
+    }
+  }
+
   await bookStore.clear();
-  for (const book of books) {
+  for (const book of finalBooks) {
     await bookStore.put(stripInlineCover(book));
     if (book.coverDataUrl) {
       await coverStore.put({
@@ -232,17 +319,18 @@ export async function applySyncedState(
     }
   }
 
-  // Clean up cached covers for books deleted on another device
-  for (const isbn of Object.keys(deleted)) {
+  // Clean up cached covers ONLY for books that remain deleted after merging live state
+  for (const isbn of Object.keys(finalDeleted)) {
     await coverStore.delete(isbn);
   }
 
   await tombStore.clear();
-  for (const [isbn, deletedAt] of Object.entries(deleted)) {
+  for (const [isbn, deletedAt] of Object.entries(finalDeleted)) {
     await tombStore.put({ isbn, deletedAt });
   }
 
   await tx.done;
+  return { hasUnpushedLocalChanges };
 }
 
 /**

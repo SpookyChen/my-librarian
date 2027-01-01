@@ -167,6 +167,8 @@ export function App() {
   const toastTimerRef = useRef<number | null>(null);
   const autoSyncTimerRef = useRef<number | null>(null);
   const syncingRef = useRef(false);
+  const pendingSyncConfigRef = useRef<GitHubSyncConfig | null>(null);
+  const inFlightIsbnsRef = useRef<Set<string>>(new Set());
 
   const showToast = useCallback(
     (
@@ -207,7 +209,11 @@ export function App() {
 
   const runSync = useCallback(
     async (cfg: GitHubSyncConfig, silent = false) => {
-      if (syncingRef.current) return;
+      if (syncingRef.current) {
+        // Queue a follow-up sync instead of dropping changes made while a sync is in flight
+        pendingSyncConfigRef.current = cfg;
+        return;
+      }
       if (typeof navigator !== 'undefined' && navigator.onLine === false) {
         if (!silent) showToast('warn', '目前處於離線狀態，恢復連線後將自動同步');
         return;
@@ -215,9 +221,13 @@ export function App() {
 
       syncingRef.current = true;
       setSyncing(true);
+      let shouldFollowUp = false;
       try {
         const result = await syncWithGitHub(cfg);
         await reloadBooks();
+        if (result.hasUnpushedLocalChanges) {
+          shouldFollowUp = true;
+        }
         if (!silent) {
           const coverNote = result.coversSynced > 0 ? `，同步 ${result.coversSynced} 張封面` : '';
           showToast(
@@ -230,6 +240,14 @@ export function App() {
       } finally {
         syncingRef.current = false;
         setSyncing(false);
+        const queuedCfg = pendingSyncConfigRef.current ?? (shouldFollowUp ? cfg : null);
+        pendingSyncConfigRef.current = null;
+        if (queuedCfg) {
+          if (autoSyncTimerRef.current) window.clearTimeout(autoSyncTimerRef.current);
+          autoSyncTimerRef.current = window.setTimeout(() => {
+            void runSync(queuedCfg, true);
+          }, 800);
+        }
       }
     },
     [reloadBooks, showToast],
@@ -471,122 +489,136 @@ export function App() {
 
   const handleIsbnDetected = useCallback(
     async (isbn: string, fromCamera = false) => {
-      const existing = await getBook(isbn);
-      if (existing) {
-        playScanFeedback('duplicate');
-        setLastScannedLabel(`已存在：${existing.title}`);
-        showToast(
-          'warn',
-          `《${existing.title}》已在書庫中（${new Date(existing.scannedAt).toLocaleDateString('zh-TW')} 掃入）`,
-          {
-            label: '編輯',
-            onClick: () => {
-              setScannerOpen(false);
-              void openBookEditor(existing);
-            },
-          },
-        );
-        if (fromCamera && !batchMode) {
-          setScannerOpen(false);
-        }
-        return;
-      }
+      // Prevent duplicate concurrent processing when scanner emits the same ISBN within milliseconds
+      if (inFlightIsbnsRef.current.has(isbn)) return;
+      inFlightIsbnsRef.current.add(isbn);
 
-      playScanFeedback('success');
-
-      if (fromCamera) {
-        if (batchMode) {
-          setBatchCount((c) => c + 1);
-          setLastScannedLabel(`查詢中 ${isbn}…`);
-        } else {
-          setScannerOpen(false);
-        }
-      }
-
-      const offlineNow = typeof navigator !== 'undefined' && navigator.onLine === false;
-      const now = new Date().toISOString();
-      const placeholder: BookRecord = {
-        isbn,
-        title: offlineNow ? `離線待查 (${isbn})` : `查詢中… (${isbn})`,
-        authors: [],
-        source: 'manual',
-        lookupStatus: 'pending',
-        status: 'unread',
-        tags: [],
-        scannedAt: now,
-        updatedAt: now,
-      };
-      await putBook(placeholder);
-      await reloadBooks();
-
-      if (offlineNow) {
-        setLastScannedLabel(`已離線暫存：${isbn}`);
-        showToast('info', `離線已暫存 ${isbn}，連網後會自動補抓書名與封面`);
-        return;
-      }
-
-      setLookingUpIsbn(isbn);
       try {
-        const meta = await lookupBookByIsbn(isbn);
-        const latest = await getBook(isbn);
-        if (latest && latest.lookupStatus === 'manual') return;
-
-        if (!meta.title) {
-          const fallback: BookRecord = {
-            ...(latest ?? placeholder),
-            title: `待補件書籍 (${isbn})`,
-            lookupStatus: 'pending',
-            updatedAt: new Date().toISOString(),
-          };
-          await putBook(fallback);
-          await reloadBooks();
-          scheduleAutoSync(syncConfig, [isbn]);
-          setLastScannedLabel(`查無資料：${isbn}`);
-
+        const existing = await getBook(isbn);
+        if (existing) {
+          playScanFeedback('duplicate');
+          setLastScannedLabel(`已存在：${existing.title}`);
           showToast(
             'warn',
-            syncConfig
-              ? `公開 API 查無 ${isbn}，將自動透過 GitHub Actions 查博客來／誠品`
-              : `API 查無 ${isbn}，已標記「待補件」`,
+            `《${existing.title}》已在書庫中（${new Date(existing.scannedAt).toLocaleDateString('zh-TW')} 掃入）`,
             {
-              label: '檢視／查書店',
+              label: '編輯',
               onClick: () => {
                 setScannerOpen(false);
-                setEditingBook(fallback);
-                setFormOpen(true);
+                void openBookEditor(existing);
               },
             },
           );
+          if (fromCamera && !batchMode) {
+            setScannerOpen(false);
+          }
           return;
         }
 
-        const resolved: BookRecord = {
-          ...(latest ?? placeholder),
-          title: meta.title,
-          authors: meta.authors,
-          publisher: meta.publisher,
-          publishedDate: meta.publishedDate,
-          coverUrl: meta.coverUrl,
-          coverDataUrl: meta.coverDataUrl,
-          source: meta.source,
-          lookupStatus: meta.lookupStatus,
-          updatedAt: new Date().toISOString(),
-        };
-        await putBook(resolved);
-        await reloadBooks();
-        scheduleAutoSync(
-          syncConfig,
-          resolved.lookupStatus === 'pending' ? [isbn] : undefined,
-        );
-        setLastScannedLabel(resolved.title);
+        // Defer pending auto-sync timer while a new scan burst is actively writing/looking up
+        if (autoSyncTimerRef.current) {
+          window.clearTimeout(autoSyncTimerRef.current);
+          autoSyncTimerRef.current = null;
+        }
 
-        const suffix = resolved.coverDataUrl || resolved.coverUrl ? '' : '（缺封面，已標記待補件）';
-        showToast('success', `已記錄《${resolved.title}》${suffix}`);
+        playScanFeedback('success');
+
+        if (fromCamera) {
+          if (batchMode) {
+            setBatchCount((c) => c + 1);
+            setLastScannedLabel(`查詢中 ${isbn}…`);
+          } else {
+            setScannerOpen(false);
+          }
+        }
+
+        const offlineNow = typeof navigator !== 'undefined' && navigator.onLine === false;
+        const now = new Date().toISOString();
+        const placeholder: BookRecord = {
+          isbn,
+          title: offlineNow ? `離線待查 (${isbn})` : `查詢中… (${isbn})`,
+          authors: [],
+          source: 'manual',
+          lookupStatus: 'pending',
+          status: 'unread',
+          tags: [],
+          scannedAt: now,
+          updatedAt: now,
+        };
+        await putBook(placeholder);
+        await reloadBooks();
+
+        if (offlineNow) {
+          setLastScannedLabel(`已離線暫存：${isbn}`);
+          showToast('info', `離線已暫存 ${isbn}，連網後會自動補抓書名與封面`);
+          return;
+        }
+
+        setLookingUpIsbn(isbn);
+        try {
+          const meta = await lookupBookByIsbn(isbn);
+          const latest = await getBook(isbn);
+          if (latest && latest.lookupStatus === 'manual') return;
+
+          if (!meta.title) {
+            const fallback: BookRecord = {
+              ...(latest ?? placeholder),
+              title: `待補件書籍 (${isbn})`,
+              lookupStatus: 'pending',
+              updatedAt: new Date().toISOString(),
+            };
+            await putBook(fallback);
+            await reloadBooks();
+            scheduleAutoSync(syncConfig, [isbn]);
+            setLastScannedLabel(`查無資料：${isbn}`);
+
+            showToast(
+              'warn',
+              syncConfig
+                ? `公開 API 查無 ${isbn}，將自動透過 GitHub Actions 查博客來／誠品`
+                : `API 查無 ${isbn}，已標記「待補件」`,
+              {
+                label: '檢視／查書店',
+                onClick: () => {
+                  setScannerOpen(false);
+                  setEditingBook(fallback);
+                  setFormOpen(true);
+                },
+              },
+            );
+            return;
+          }
+
+          const resolved: BookRecord = {
+            ...(latest ?? placeholder),
+            title: meta.title,
+            authors: meta.authors,
+            publisher: meta.publisher,
+            publishedDate: meta.publishedDate,
+            coverUrl: meta.coverUrl,
+            coverDataUrl: meta.coverDataUrl,
+            source: meta.source,
+            lookupStatus: meta.lookupStatus,
+            updatedAt: new Date().toISOString(),
+          };
+          await putBook(resolved);
+          await reloadBooks();
+          scheduleAutoSync(
+            syncConfig,
+            resolved.lookupStatus === 'pending' ? [isbn] : undefined,
+          );
+          setLastScannedLabel(resolved.title);
+
+          const suffix = resolved.coverDataUrl || resolved.coverUrl ? '' : '（缺封面，已標記待補件）';
+          showToast('success', `已記錄《${resolved.title}》${suffix}`);
+        } finally {
+          setLookingUpIsbn((curr) => (curr === isbn ? null : curr));
+        }
       } finally {
-        setLookingUpIsbn((curr) => (curr === isbn ? null : curr));
+        inFlightIsbnsRef.current.delete(isbn);
       }
     },
-    [batchMode, reloadBooks, scheduleAutoSync, showToast, syncConfig],
+    [batchMode, openBookEditor, reloadBooks, scheduleAutoSync, showToast, syncConfig],
   );
 
   // Global USB / Bluetooth HID barcode scanner listener

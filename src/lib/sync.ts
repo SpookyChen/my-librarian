@@ -4,9 +4,10 @@ import {
   getAllBooks,
   getAllCoverRecords,
   getAllTombstones,
-  mergeBookRecords,
+  mergeLibraryStates,
   putCoverDataUrl,
 } from './db';
+export { mergeLibraryStates };
 import { fetchAndCompressCover, sanitizeCoverUrlForStorage } from './cover';
 
 const CONFIG_STORAGE_KEY = 'librarian.syncConfig.v1';
@@ -85,53 +86,6 @@ function contentEndpoint(config: GitHubSyncConfig, path: string): string {
     .map((seg) => encodeURIComponent(seg))
     .join('/');
   return `https://api.github.com/repos/${encodeURIComponent(config.owner)}/${encodeURIComponent(config.repo)}/contents/${encodedPath}`;
-}
-
-/**
- * Pure two-way merge of local and remote libraries respecting deletion tombstones and manual locks.
- */
-export function mergeLibraryStates(
-  localBooks: BookRecord[],
-  localDeleted: Record<string, string>,
-  remoteBooks: BookRecord[],
-  remoteDeleted: Record<string, string>,
-): { books: BookRecord[]; deleted: Record<string, string> } {
-  const localMap = new Map(localBooks.map((b) => [b.isbn, b]));
-  const remoteMap = new Map(remoteBooks.map((b) => [b.isbn, b]));
-
-  const allIsbns = new Set([
-    ...localMap.keys(),
-    ...remoteMap.keys(),
-    ...Object.keys(localDeleted),
-    ...Object.keys(remoteDeleted),
-  ]);
-
-  const mergedBooks: BookRecord[] = [];
-  const mergedDeleted: Record<string, string> = {};
-
-  for (const isbn of allIsbns) {
-    const localBook = localMap.get(isbn);
-    const remoteBook = remoteMap.get(isbn);
-    const delLocal = localDeleted[isbn];
-    const delRemote = remoteDeleted[isbn];
-    const latestDelete =
-      delLocal && delRemote ? (delLocal > delRemote ? delLocal : delRemote) : (delLocal ?? delRemote);
-
-    const candidate =
-      localBook && remoteBook
-        ? mergeBookRecords(localBook, remoteBook)
-        : (localBook ?? remoteBook);
-
-    if (latestDelete && (!candidate || latestDelete > candidate.updatedAt)) {
-      mergedDeleted[isbn] = latestDelete;
-    } else if (candidate) {
-      mergedBooks.push(candidate);
-    }
-  }
-
-  // Deterministic ISBN ordering keeps git diffs minimal & readable
-  mergedBooks.sort((a, b) => a.isbn.localeCompare(b.isbn));
-  return { books: mergedBooks, deleted: mergedDeleted };
 }
 
 /** Strip local-only base64 coverDataUrl and scrub any Worker proxy API keys before writing books.json */
@@ -292,12 +246,26 @@ export interface SyncResult {
   pushed: boolean;
   coversSynced: number;
   syncedAt: string;
+  hasUnpushedLocalChanges: boolean;
 }
+
+// Serialize concurrent syncWithGitHub callers (e.g. autoSync + pollEnrichmentResults)
+let activeSyncChain: Promise<unknown> = Promise.resolve();
 
 /**
  * Full two-way GitHub Repo sync with 409 Conflict auto-retry and private cover syncing.
  */
-export async function syncWithGitHub(config: GitHubSyncConfig, attempt = 0): Promise<SyncResult> {
+export function syncWithGitHub(config: GitHubSyncConfig, attempt = 0): Promise<SyncResult> {
+  const run = async (): Promise<SyncResult> => syncWithGitHubInternal(config, attempt);
+  const next = activeSyncChain.then(run, run);
+  activeSyncChain = next.catch(() => {});
+  return next;
+}
+
+async function syncWithGitHubInternal(
+  config: GitHubSyncConfig,
+  attempt = 0,
+): Promise<SyncResult> {
   const [localBooks, localDeleted, localCovers, remote] = await Promise.all([
     getAllBooks(),
     getAllTombstones(),
@@ -380,7 +348,7 @@ export async function syncWithGitHub(config: GitHubSyncConfig, attempt = 0): Pro
 
     if (putRes.status === 409 && attempt < 2) {
       // Another device or GitHub Actions pushed simultaneously — retry cleanly
-      return syncWithGitHub(config, attempt + 1);
+      return syncWithGitHubInternal(config, attempt + 1);
     }
 
     if (!putRes.ok) {
@@ -390,7 +358,7 @@ export async function syncWithGitHub(config: GitHubSyncConfig, attempt = 0): Pro
     pushed = true;
   }
 
-  await applySyncedState(mergedBooks, mergedDeleted);
+  const { hasUnpushedLocalChanges } = await applySyncedState(mergedBooks, mergedDeleted);
   const syncedAt = new Date().toISOString();
   localStorage.setItem(LAST_SYNC_STORAGE_KEY, syncedAt);
 
@@ -399,6 +367,7 @@ export async function syncWithGitHub(config: GitHubSyncConfig, attempt = 0): Pro
     pushed,
     coversSynced,
     syncedAt,
+    hasUnpushedLocalChanges,
   };
 }
 

@@ -125,4 +125,39 @@ describe('sync utilities', () => {
       'https://books.google.com/books/content?id=1',
     );
   });
+
+  it('preserves books scanned or resolved locally while an earlier sync snapshot finishes', () => {
+    // Sync snapshot taken at t=01s only knew about Book A (still pending)
+    const syncedSnapshotBooks = [
+      makeBook({
+        isbn: '9780132350884',
+        title: '查詢中… (9780132350884)',
+        lookupStatus: 'pending',
+        updatedAt: '2027-01-01T05:00:01.000Z',
+      }),
+    ];
+
+    // By t=04s when sync finishes, Book A finished lookup AND user batch-scanned Book B
+    const liveLocalBooks = [
+      makeBook({
+        isbn: '9780132350884',
+        title: 'Clean Code',
+        authors: ['Robert C. Martin'],
+        lookupStatus: 'resolved',
+        updatedAt: '2027-01-01T05:00:03.000Z',
+      }),
+      makeBook({
+        isbn: '9789861339443',
+        title: '山茶花情書',
+        authors: ['小川糸'],
+        lookupStatus: 'resolved',
+        updatedAt: '2027-01-01T05:00:04.000Z',
+      }),
+    ];
+
+    const finalState = mergeLibraryStates(liveLocalBooks, {}, syncedSnapshotBooks, {});
+    expect(finalState.books.map((b) => b.isbn)).toEqual(['9780132350884', '9789861339443']);
+    expect(finalState.books[0].title).toBe('Clean Code');
+    expect(finalState.books[1].title).toBe('山茶花情書');
+  });
 });
