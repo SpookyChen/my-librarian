@@ -5,7 +5,15 @@ export interface WorkerBookMetadata {
   publisher?: string;
   publishedDate?: string;
   coverUrl?: string;
-  source: 'eslite' | 'books.com.tw' | 'kingstone' | 'taaze' | 'openbd' | 'google' | 'openlibrary';
+  source:
+    | 'eslite'
+    | 'books.com.tw'
+    | 'kingstone'
+    | 'taaze'
+    | 'nbinet'
+    | 'openbd'
+    | 'google'
+    | 'openlibrary';
 }
 
 export interface WorkerSeriesSearchItem {
@@ -31,6 +39,7 @@ export const ALLOWED_COVER_HOSTS = new Set([
   'books.google.com',
   'covers.openlibrary.org',
   'cover.openbd.jp',
+  'www.hanmoto.com',
 ]);
 
 export function isAllowedCoverUrl(rawUrl: string): boolean {
@@ -125,6 +134,107 @@ export function expandCoverCandidates(rawUrl?: string): string[] {
     return [...new Set(out)];
   }
   return [rawUrl];
+}
+
+/**
+ * Detect WorldCat / Library of Congress Hanyu Pinyin romanized metadata returned by
+ * Google Books or Open Library for Taiwan/HK ISBNs (e.g. "Wei xian xin ling", "Huang guan wen hua chu ban").
+ */
+export function isRomanizedChineseMetadata(
+  isbn: string,
+  title?: string,
+  publisher?: string,
+): boolean {
+  if (!/^978(?:957|986|626|962)/.test(isbn)) return false;
+  const hasCjk = (s?: string) => Boolean(s && /[\u4e00-\u9fff\u3040-\u30ff]/.test(s));
+  if (publisher && !hasCjk(publisher) && /\b(?:chu ban|wen hua|shu ju|gong si|tu shu|shi ye|wen xue|za zhi)\b/i.test(publisher)) {
+    return true;
+  }
+  if (title && !hasCjk(title)) {
+    // Common Pinyin bigrams/syllables that rarely appear together in genuine English titles
+    const pinyinSyllables = title.match(/\b(?:zhi|shi|de|yi|wen|hua|xin|ling|liu|lang|qing|cheng|zheng|ren|xiao|gei|shang|wai|xiu|lian|ying|wu|chi|xia|xiang|yue|hao|tai|po|an|shen|zhong|fan|zhui|ji|lu)\b/gi);
+    if ((pinyinSyllables?.length ?? 0) >= 2) return true;
+  }
+  return false;
+}
+
+/**
+ * Parse a Taiwan National Central Library (NBINet Primo VE) JSON response for an ISBN.
+ */
+export function parseNbinetResponse(data: unknown): Omit<WorkerBookMetadata, 'isbn'> | null {
+  const docs = (
+    data as {
+      docs?: Array<{
+        pnx?: {
+          display?: {
+            title?: string[];
+            creator?: string[];
+            contributor?: string[];
+            publisher?: string[];
+            creationdate?: string[];
+          };
+        };
+      }>;
+    }
+  )?.docs;
+  if (!Array.isArray(docs) || docs.length === 0) return null;
+
+  const display = docs[0]?.pnx?.display;
+  const rawTitle = display?.title?.[0];
+  if (!rawTitle) return null;
+
+  const title = rawTitle
+    .split(/\s+\/\s+/)[0]
+    .replace(/\s*:\s*/g, '：')
+    .trim();
+  if (!title) return null;
+
+  const rawCreators = [...(display?.creator ?? []), ...(display?.contributor ?? [])];
+  const authors = [
+    ...new Set(
+      rawCreators
+        .map((c) => {
+          const qMatch = /\$\$Q([^$]+)/.exec(c);
+          const cleaned = (qMatch ? qMatch[1] : c)
+            .replace(/,\s*\d{4}-.*$/, '')
+            .replace(/\s*\([^)]*\)\s*/g, '')
+            .trim();
+          return cleaned;
+        })
+        .filter(Boolean),
+    ),
+  ].slice(0, 3);
+
+  const rawPub = display?.publisher?.[0];
+  const publisher = rawPub
+    ? rawPub
+        .replace(/^[^:：]+[:：]\s*/, '')
+        .replace(/,\s*\d{4}.*$/, '')
+        .trim()
+    : undefined;
+
+  const rawDate = display?.creationdate?.[0];
+  let publishedDate: string | undefined;
+  if (rawDate) {
+    const full = /(\d{4})[./-](\d{1,2})[./-](\d{1,2})/.exec(rawDate);
+    const ym = /(\d{4})[./-](\d{1,2})/.exec(rawDate);
+    const y = /(\d{4})/.exec(rawDate);
+    if (full) {
+      publishedDate = `${full[1]}-${full[2].padStart(2, '0')}-${full[3].padStart(2, '0')}`;
+    } else if (ym) {
+      publishedDate = `${ym[1]}-${ym[2].padStart(2, '0')}`;
+    } else if (y) {
+      publishedDate = y[1];
+    }
+  }
+
+  return {
+    title,
+    authors,
+    publisher: publisher || undefined,
+    publishedDate,
+    source: 'nbinet',
+  };
 }
 
 export function decodeHtmlEntities(str = ''): string {

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   expandCoverCandidates,
   isAllowedCoverUrl,
+  isRomanizedChineseMetadata,
   parseBooksComProductHtml,
   parseBooksComSearchHtml,
   parseBooksComSearchList,
@@ -9,6 +10,7 @@ import {
   parseEsliteSearchList,
   parseKingstoneSearchHtml,
   parseKingstoneSearchList,
+  parseNbinetResponse,
   parseProductDetailHtml,
   parseTaazeSearchHtml,
   parseTaazeSearchList,
@@ -269,5 +271,41 @@ describe('worker parsers & security', () => {
       `<meta property="book:isbn" content="9789575646370"/>`,
     );
     expect(taazeDetail.isbn).toBe('9789575646370');
+
+    // Rejects WorldCat/LC Pinyin romanization on TW ISBNs while allowing genuine English books
+    expect(
+      isRomanizedChineseMetadata(
+        '9789573319634',
+        'Wei xian xin ling: Dangerous mind',
+        'Huang guan wen hua chu ban you xian gong si',
+      ),
+    ).toBe(true);
+    expect(isRomanizedChineseMetadata('9789573319634', '危險心靈', '皇冠文化')).toBe(false);
+    expect(isRomanizedChineseMetadata('9780679824114', 'Dinosaurs Before Dark', 'Random House')).toBe(
+      false,
+    );
+
+    // Parses Taiwan National Central Library (NBINet Primo VE) metadata cleanly
+    const nbinet = parseNbinetResponse({
+      docs: [
+        {
+          pnx: {
+            display: {
+              title: ['客留宗跡 : 豐原神岡建築文化 / 吳中杰主編'],
+              creator: ['吳中杰 (語言學), 編輯$$Q吳中杰'],
+              publisher: ['臺中市 : 臺中市政府客家事務委員會'],
+              creationdate: ['2020.11.30'],
+            },
+          },
+        },
+      ],
+    });
+    expect(nbinet).toEqual({
+      title: '客留宗跡：豐原神岡建築文化',
+      authors: ['吳中杰'],
+      publisher: '臺中市政府客家事務委員會',
+      publishedDate: '2020-11-30',
+      source: 'nbinet',
+    });
   });
 });

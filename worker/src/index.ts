@@ -2,6 +2,7 @@ import {
   expandCoverCandidates,
   isAllowedCoverUrl,
   isPlaceholderCoverUrl,
+  isRomanizedChineseMetadata,
   needsCoverProxy,
   parseBooksComProductHtml,
   parseBooksComSearchHtml,
@@ -10,6 +11,7 @@ import {
   parseEsliteSearchList,
   parseKingstoneSearchHtml,
   parseKingstoneSearchList,
+  parseNbinetResponse,
   parseProductDetailHtml,
   parseTaazeSearchHtml,
   parseTaazeSearchList,
@@ -139,6 +141,17 @@ async function queryTaaze(isbn: string): Promise<ProviderPartial | null> {
   if (!res?.ok) return null;
   const html = await res.text();
   return parseTaazeSearchHtml(html);
+}
+
+async function queryNbinet(isbn: string): Promise<ProviderPartial | null> {
+  const url = `https://nbinet.primo.exlibrisgroup.com/primaws/rest/pub/pnxs?inst=886NCL_NBINET&lang=zh-tw&limit=3&q=any,contains,${encodeURIComponent(isbn)}&scope=MyInstitution&skipDelivery=Y&tab=LibraryCatalog&vid=886NCL_NBINET:NBINET`;
+  const res = await fetchWithTimeout(url, { headers: BROWSER_HEADERS });
+  if (!res?.ok) return null;
+  try {
+    return parseNbinetResponse(await res.json());
+  } catch {
+    return null;
+  }
 }
 
 async function queryOpenBd(isbn: string): Promise<ProviderPartial | null> {
@@ -293,9 +306,9 @@ async function verifyCoverUrl(url: string): Promise<boolean> {
   });
   if (!res?.ok || !res.body) return false;
 
-  // Reject TAAZE's exact 9,840-byte "暫無圖片" placeholder JPEG
+  // Reject TAAZE's known "暫無圖片" placeholder JPEGs (9,840 bytes & 8,140 bytes)
   const cl = Number(res.headers.get('content-length') || '0');
-  if (url.includes('media.taaze.tw') && cl === 9840) {
+  if (url.includes('media.taaze.tw') && (cl === 9840 || cl === 8140)) {
     res.body.cancel().catch(() => {});
     return false;
   }
@@ -358,7 +371,15 @@ async function handleLookup(isbn: string, workerOrigin: string, env: Env): Promi
   const providers = isTwEan
     ? [queryEslite, queryBooksCom, queryKingstone, queryTaaze]
     : isTwHk
-      ? [queryEslite, queryBooksCom, queryKingstone, queryTaaze, queryGoogleBooks, queryOpenLibrary]
+      ? [
+          queryEslite,
+          queryBooksCom,
+          queryKingstone,
+          queryTaaze,
+          queryNbinet,
+          queryGoogleBooks,
+          queryOpenLibrary,
+        ]
       : isJp
         ? [queryOpenBd, queryGoogleBooks, queryEslite, queryBooksCom, queryTaaze, queryOpenLibrary]
         : [queryGoogleBooks, queryOpenLibrary, queryEslite, queryBooksCom, queryTaaze];
@@ -371,18 +392,26 @@ async function handleLookup(isbn: string, workerOrigin: string, env: Env): Promi
     const res = await query(isbn);
     if (!res) continue;
 
-    if (merged === null) {
-      merged = res;
-    } else {
-      const current: ProviderPartial = merged;
-      merged = {
-        ...current,
-        title: current.title || res.title,
-        authors: current.authors.length > 0 ? current.authors : res.authors,
-        publisher: current.publisher || res.publisher,
-        publishedDate: current.publishedDate || res.publishedDate,
-        coverUrl: current.coverUrl || res.coverUrl,
-      };
+    // Never accept Library of Congress / WorldCat Pinyin romanized titles or publishers for TW/HK ISBNs
+    // (still allow their verified cover image as a fallback if bookstores missed it!)
+    const romanized =
+      (res.source === 'google' || res.source === 'openlibrary') &&
+      isRomanizedChineseMetadata(isbn, res.title, res.publisher);
+
+    if (!romanized) {
+      if (merged === null) {
+        merged = res;
+      } else {
+        const current: ProviderPartial = merged;
+        merged = {
+          ...current,
+          title: current.title || res.title,
+          authors: current.authors.length > 0 ? current.authors : res.authors,
+          publisher: current.publisher || res.publisher,
+          publishedDate: current.publishedDate || res.publishedDate,
+          coverUrl: current.coverUrl || res.coverUrl,
+        };
+      }
     }
 
     // Verify cover candidates BEFORE deciding to break early (so a 403 Kingstone .webp never blocks TAAZE fallback)
@@ -393,7 +422,7 @@ async function handleLookup(isbn: string, workerOrigin: string, env: Env): Promi
       );
     }
 
-    if (merged.title && merged.authors.length > 0 && merged.publishedDate && verifiedRawCover) {
+    if (merged?.title && merged.authors.length > 0 && merged.publishedDate && verifiedRawCover) {
       break;
     }
   }
@@ -402,6 +431,13 @@ async function handleLookup(isbn: string, workerOrigin: string, env: Env): Promi
     return jsonResponse({ found: false, isbn }, env, 200, {
       'Cache-Control': 'public, max-age=300',
     });
+  }
+
+  if (!verifiedRawCover && isJp) {
+    verifiedRawCover = await pickFirstWorkingCover(
+      [`https://www.hanmoto.com/bd/img/${isbn}.jpg`],
+      triedCovers,
+    );
   }
 
   if (!verifiedRawCover && !isTwEan) {
