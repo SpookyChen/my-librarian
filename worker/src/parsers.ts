@@ -88,21 +88,41 @@ export function sniffImageContentType(bytes: Uint8Array): string | null {
   return null;
 }
 
+export function isPlaceholderCoverUrl(rawUrl?: string): boolean {
+  if (!rawUrl) return true;
+  return /(?:\/images\/restricted\.|noimg|no_image|default_book)/i.test(rawUrl);
+}
+
+/**
+ * Derive Kingstone's real product cover URL from its numeric product ID.
+ * For 18+ restricted books, Kingstone replaces search/og:image thumbnails with
+ * `/images/restricted.jpg`, while the actual cover remains accessible on S3 by product ID.
+ */
+export function kingstoneProductCoverFromId(prodId?: string): string | undefined {
+  if (!prodId || !/^\d{10,}$/.test(prodId)) return undefined;
+  const prefix = prodId.slice(0, 5);
+  return `https://assets.kingstone.com.tw/book/images/product/${prefix}/${prodId}/${prodId}b.jpg`;
+}
+
 /**
  * Expand a cover URL into ordered fallback candidates.
- * Kingstone S3 often returns 403 on .webp while .jpg returns 200.
+ * Kingstone S3 often returns 403 on .webp while .jpg returns 200, and some older IDs only have m.jpg.
  */
 export function expandCoverCandidates(rawUrl?: string): string[] {
-  if (!rawUrl) return [];
+  if (!rawUrl || isPlaceholderCoverUrl(rawUrl)) return [];
   if (rawUrl.includes('kingstone.com.tw')) {
+    const out: string[] = [];
     if (/\.webp(\?|$)/i.test(rawUrl)) {
-      const jpgVariant = rawUrl.replace(/\.webp(\?|$)/i, '.jpg$1');
-      return [jpgVariant, rawUrl];
+      out.push(rawUrl.replace(/\.webp(\?|$)/i, '.jpg$1'), rawUrl);
+    } else if (/\.jpg(\?|$)/i.test(rawUrl)) {
+      out.push(rawUrl, rawUrl.replace(/\.jpg(\?|$)/i, '.webp$1'));
+    } else {
+      out.push(rawUrl);
     }
-    if (/\.jpg(\?|$)/i.test(rawUrl)) {
-      const webpVariant = rawUrl.replace(/\.jpg(\?|$)/i, '.webp$1');
-      return [rawUrl, webpVariant];
+    if (/b\.jpg(\?|$)/i.test(rawUrl)) {
+      out.push(rawUrl.replace(/b\.jpg(\?|$)/i, 'm.jpg$1'));
     }
+    return [...new Set(out)];
   }
   return [rawUrl];
 }
@@ -310,6 +330,7 @@ export function parseKingstoneSearchHtml(html: string): Omit<WorkerBookMetadata,
       .trim();
 
     // Prefer .jpg img src over .webp source srcset because Kingstone S3 frequently 403s .webp
+    const prodId = scope.match(/href="\/basic\/(\d+)/i)?.[1];
     const jpgMatch = scope.match(
       /(https?:\/\/(?:assets|cdn)\.kingstone\.com\.tw\/(?:prodassets|book\/images\/product)\/[^"'\s)]+\.jpg(?:\?[^"'\s)]*)?)/i,
     );
@@ -317,7 +338,10 @@ export function parseKingstoneSearchHtml(html: string): Omit<WorkerBookMetadata,
       /(https?:\/\/(?:assets|cdn)\.kingstone\.com\.tw\/(?:prodassets|book\/images\/product)\/[^"'\s)]+)/i,
     );
     const rawImg = jpgMatch?.[1] ?? anyImgMatch?.[1];
-    const coverUrl = rawImg ? decodeHtmlEntities(rawImg) : undefined;
+    let coverUrl = rawImg ? decodeHtmlEntities(rawImg) : undefined;
+    if (!coverUrl || isPlaceholderCoverUrl(coverUrl)) {
+      coverUrl = kingstoneProductCoverFromId(prodId);
+    }
 
     const authorBlock = scope
       .match(/class="author"[^>]*>([\s\S]*?)<\/div>/i)?.[1]
@@ -567,6 +591,9 @@ export function parseKingstoneSearchList(html: string): WorkerSeriesSearchItem[]
     if (coverUrl && /\.webp(\?|$)/i.test(coverUrl)) {
       coverUrl = coverUrl.replace(/\.webp(\?|$)/i, '.jpg$1');
     }
+    if (!coverUrl || isPlaceholderCoverUrl(coverUrl)) {
+      coverUrl = kingstoneProductCoverFromId(prodId);
+    }
 
     const authorBlock = scope
       .match(/class="author"[^>]*>([\s\S]*?)<\/div>/i)?.[1]
@@ -651,6 +678,7 @@ export function parseTaazeSearchList(html: string): WorkerSeriesSearchItem[] {
 export function parseProductDetailHtml(
   source: 'books.com.tw' | 'kingstone' | 'taaze',
   html: string,
+  sourceProductId?: string,
 ): {
   isbn?: string;
   title?: string;
@@ -687,6 +715,9 @@ export function parseProductDetailHtml(
     let coverUrl = ogImage ? decodeHtmlEntities(ogImage) : undefined;
     if (coverUrl && /\.webp(\?|$)/i.test(coverUrl)) {
       coverUrl = coverUrl.replace(/\.webp(\?|$)/i, '.jpg$1');
+    }
+    if (!coverUrl || isPlaceholderCoverUrl(coverUrl)) {
+      coverUrl = kingstoneProductCoverFromId(sourceProductId);
     }
 
     return {

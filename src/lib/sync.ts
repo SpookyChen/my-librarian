@@ -195,7 +195,7 @@ export async function downloadPrivateCover(
     `${contentEndpoint(config, coverPath)}?ref=${encodeURIComponent(config.branch)}`,
     {
       headers: githubHeaders(config.token, 'application/vnd.github.raw+json'),
-      cache: 'force-cache',
+      cache: 'no-cache',
     },
   );
   if (!res.ok) return null;

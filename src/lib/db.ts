@@ -122,7 +122,8 @@ export async function getBookWithCover(isbn: string): Promise<BookRecord | undef
   const db = await getDb();
   const [book, cover] = await Promise.all([db.get('books', isbn), db.get('covers', isbn)]);
   if (!book) return undefined;
-  return cover ? { ...book, coverDataUrl: cover.dataUrl } : book;
+  const isFreshCover = cover && (!book.coverPath || cover.coverPath === book.coverPath);
+  return isFreshCover ? { ...book, coverDataUrl: cover.dataUrl } : book;
 }
 
 export async function getCoverDataUrl(isbn: string): Promise<string | undefined> {
@@ -133,19 +134,26 @@ export async function getCoverDataUrl(isbn: string): Promise<string | undefined>
 
 /**
  * Batch-read cached covers ONLY for the currently visible page of books.
+ * When a target provides an expected `coverPath`, stale cached entries from an older path
+ * (e.g. a replaced `.jpg` placeholder upgraded to `.webp`) are skipped so the caller re-fetches.
  */
-export async function getCoversBatch(isbns: string[]): Promise<Record<string, string>> {
-  if (isbns.length === 0) return {};
+export async function getCoversBatch(
+  targets: Array<string | { isbn: string; coverPath?: string }>,
+): Promise<Record<string, string>> {
+  if (targets.length === 0) return {};
+  const normalized = targets.map((t) => (typeof t === 'string' ? { isbn: t } : t));
   const db = await getDb();
   const tx = db.transaction('covers', 'readonly');
-  const results = await Promise.all(isbns.map((isbn) => tx.store.get(isbn)));
+  const results = await Promise.all(normalized.map((t) => tx.store.get(t.isbn)));
   await tx.done;
 
   const map: Record<string, string> = {};
-  for (const row of results) {
-    if (row?.dataUrl) {
-      map[row.isbn] = row.dataUrl;
-    }
+  for (let i = 0; i < normalized.length; i++) {
+    const row = results[i];
+    const expectedPath = normalized[i].coverPath;
+    if (!row?.dataUrl) continue;
+    if (expectedPath && row.coverPath !== expectedPath) continue;
+    map[row.isbn] = row.dataUrl;
   }
   return map;
 }
@@ -306,6 +314,8 @@ export async function applySyncedState(
     }
   }
 
+  const liveBookMap = new Map(liveBooks.map((b) => [b.isbn, b]));
+
   await bookStore.clear();
   for (const book of finalBooks) {
     await bookStore.put(stripInlineCover(book));
@@ -316,6 +326,16 @@ export async function applySyncedState(
         coverPath: book.coverPath,
         updatedAt: book.updatedAt,
       });
+    } else {
+      // Invalidate stale local cover cache if remote enrichment replaced coverPath or coverUrl
+      const prev = liveBookMap.get(book.isbn);
+      if (
+        prev &&
+        book.coverPath &&
+        (prev.coverPath !== book.coverPath || prev.coverUrl !== book.coverUrl)
+      ) {
+        await coverStore.delete(book.isbn);
+      }
     }
   }
 

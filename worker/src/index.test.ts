@@ -238,10 +238,14 @@ describe('worker parsers & security', () => {
 
     const ksDetail = parseProductDetailHtml(
       'kingstone',
-      `<meta name="description" content="ISBN: 9786264150187"><li><span>出版日：</span>2024/12/19</li>`,
+      `<meta property="og:image" content="https://assets.kingstone.com.tw/images/restricted.jpg"><meta name="description" content="ISBN: 9786264150187"><li><span>出版日：</span>2024/12/19</li>`,
+      '2019479355038',
     );
     expect(ksDetail.isbn).toBe('9786264150187');
     expect(ksDetail.publishedDate).toBe('2024-12-19');
+    expect(ksDetail.coverUrl).toBe(
+      'https://assets.kingstone.com.tw/book/images/product/20194/2019479355038/2019479355038b.jpg',
+    );
 
     const booksList = parseBooksComSearchList(`
       <a href="//search.books.com.tw/redirect/move/key/x/item/0010886126/page/1" title="測試系列 1"></a>

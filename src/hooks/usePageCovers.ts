@@ -33,8 +33,8 @@ export function usePageCovers(
 
     async function load() {
       try {
-        const isbns = visibleBooks.map((b) => b.isbn);
-        const cachedMap = await getCoversBatch(isbns);
+        const targets = visibleBooks.map((b) => ({ isbn: b.isbn, coverPath: b.coverPath }));
+        const cachedMap = await getCoversBatch(targets);
         if (cancelled) return;
         setCovers(cachedMap);
 

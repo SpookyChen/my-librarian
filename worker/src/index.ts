@@ -1,6 +1,7 @@
 import {
   expandCoverCandidates,
   isAllowedCoverUrl,
+  isPlaceholderCoverUrl,
   needsCoverProxy,
   parseBooksComProductHtml,
   parseBooksComSearchHtml,
@@ -280,7 +281,7 @@ function refererForUrl(targetUrl: string): string | undefined {
  * (handles S3 buckets like Kingstone that serve valid JPEGs with application/octet-stream).
  */
 async function verifyCoverUrl(url: string): Promise<boolean> {
-  if (!isAllowedCoverUrl(url)) return false;
+  if (!isAllowedCoverUrl(url) || isPlaceholderCoverUrl(url)) return false;
   const referer = refererForUrl(url);
   const res = await fetchWithTimeout(url, {
     method: 'GET',
@@ -291,6 +292,13 @@ async function verifyCoverUrl(url: string): Promise<boolean> {
     },
   });
   if (!res?.ok || !res.body) return false;
+
+  // Reject TAAZE's exact 9,840-byte "暫無圖片" placeholder JPEG
+  const cl = Number(res.headers.get('content-length') || '0');
+  if (url.includes('media.taaze.tw') && cl === 9840) {
+    res.body.cancel().catch(() => {});
+    return false;
+  }
 
   const ct = (res.headers.get('content-type') || '').toLowerCase();
   const plausibleCt =
@@ -429,7 +437,7 @@ async function handleLookup(isbn: string, workerOrigin: string, env: Env): Promi
 }
 
 async function handleCoverProxy(targetUrl: string, env: Env): Promise<Response> {
-  if (!isAllowedCoverUrl(targetUrl)) {
+  if (!isAllowedCoverUrl(targetUrl) || isPlaceholderCoverUrl(targetUrl)) {
     return jsonResponse({ error: 'Cover host not allowed' }, env, 403);
   }
 
@@ -630,7 +638,7 @@ async function handleProductDetail(
     return jsonResponse({ found: false, source, id }, env, 200);
   }
 
-  const parsed = parseProductDetailHtml(source, await res.text());
+  const parsed = parseProductDetailHtml(source, await res.text(), id);
   return jsonResponse(
     {
       found: Boolean(parsed.isbn),
