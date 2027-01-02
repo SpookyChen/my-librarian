@@ -4,6 +4,7 @@ import {
   CloudDownload,
   ExternalLink,
   ImageOff,
+  ImagePlus,
   Loader2,
   RefreshCw,
   Save,
@@ -21,7 +22,7 @@ interface BookFormModalProps {
   prefillIsbn?: string;
   hasCloudSync: boolean;
   onClose: () => void;
-  onSave: (book: BookRecord) => Promise<void>;
+  onSave: (book: BookRecord, options?: { coverReplaced?: boolean }) => Promise<void>;
   onDelete?: (isbn: string) => Promise<void>;
   onRefetch?: (isbn: string) => Promise<Partial<BookRecord> | null>;
   onCloudEnrich?: (book: BookRecord) => Promise<BookRecord | null>;
@@ -47,6 +48,7 @@ export function BookFormModal({
   const [publishedDate, setPublishedDate] = useState('');
   const [coverUrl, setCoverUrl] = useState('');
   const [coverDataUrl, setCoverDataUrl] = useState<string | undefined>(undefined);
+  const [coverReplaced, setCoverReplaced] = useState(false);
   const [status, setStatus] = useState<ReadingStatus>('unread');
   const [lookupStatus, setLookupStatus] = useState<LookupStatus>('manual');
   const [tagsText, setTagsText] = useState('');
@@ -83,6 +85,7 @@ export function BookFormModal({
       setTagsText('');
       setNotes('');
     }
+    setCoverReplaced(false);
     setError(null);
     setInfoMessage(null);
   }, [open, initialBook, prefillIsbn]);
@@ -94,13 +97,18 @@ export function BookFormModal({
 
   const handleCoverUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    // Reset input value so picking the same image again still triggers onChange
+    e.target.value = '';
     if (!file) return;
+    setError(null);
     try {
       const compressed = await compressCoverFile(file);
       setCoverDataUrl(compressed);
+      setCoverUrl('');
+      setCoverReplaced(true);
       setLookupStatus('manual');
     } catch {
-      setError('圖片處理失敗，請改用 JPG / PNG / WebP 格式。');
+      setError('圖片處理失敗，請改用 JPG / PNG / WebP / HEIC 格式。');
     }
   };
 
@@ -225,7 +233,7 @@ export function BookFormModal({
         publisher: publisher.trim() || undefined,
         publishedDate: publishedDate.trim() || undefined,
         coverUrl: coverUrl.trim() || undefined,
-        coverPath: initialBook?.coverPath,
+        coverPath: coverReplaced ? undefined : initialBook?.coverPath,
         coverDataUrl,
         source: initialBook?.source ?? 'manual',
         lookupStatus,
@@ -238,7 +246,7 @@ export function BookFormModal({
         scannedAt: initialBook?.scannedAt ?? now,
         updatedAt: now,
       };
-      await onSave(record);
+      await onSave(record, { coverReplaced });
       onClose();
     } finally {
       setBusy(false);
@@ -311,8 +319,19 @@ export function BookFormModal({
 
               <div className="flex flex-wrap items-center gap-2">
                 <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700">
+                  <ImagePlus className="h-3.5 w-3.5 text-amber-400" />
+                  從相簿選圖
+                  <input
+                    type="file"
+                    accept="image/*"
+                    onChange={handleCoverUpload}
+                    className="hidden"
+                  />
+                </label>
+
+                <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700">
                   <Camera className="h-3.5 w-3.5 text-amber-400" />
-                  拍實體封面／選圖
+                  拍實體封面
                   <input
                     type="file"
                     accept="image/*"
@@ -325,7 +344,10 @@ export function BookFormModal({
                 {coverDataUrl && (
                   <button
                     type="button"
-                    onClick={() => setCoverDataUrl(undefined)}
+                    onClick={() => {
+                      setCoverDataUrl(undefined);
+                      setCoverReplaced(false);
+                    }}
                     className="text-xs text-rose-400 hover:underline"
                   >
                     清除本地圖

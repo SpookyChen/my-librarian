@@ -11,6 +11,7 @@ export interface CoverCacheRecord {
   isbn: string;
   dataUrl: string;
   coverPath?: string;
+  dirty?: boolean;
   updatedAt: string;
 }
 
@@ -167,12 +168,14 @@ export async function putCoverDataUrl(
   isbn: string,
   dataUrl: string,
   coverPath?: string,
+  dirty = false,
 ): Promise<void> {
   const db = await getDb();
   await db.put('covers', {
     isbn,
     dataUrl,
     coverPath,
+    ...(dirty ? { dirty: true } : {}),
     updatedAt: new Date().toISOString(),
   });
 }
@@ -328,13 +331,17 @@ export async function applySyncedState(
       });
     } else {
       // Invalidate stale local cover cache if remote enrichment replaced coverPath or coverUrl
+      // Never wipe a locally-replaced dirty cover waiting to be uploaded!
       const prev = liveBookMap.get(book.isbn);
       if (
         prev &&
         book.coverPath &&
         (prev.coverPath !== book.coverPath || prev.coverUrl !== book.coverUrl)
       ) {
-        await coverStore.delete(book.isbn);
+        const existingCover = await coverStore.get(book.isbn);
+        if (!existingCover?.dirty) {
+          await coverStore.delete(book.isbn);
+        }
       }
     }
   }

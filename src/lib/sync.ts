@@ -230,12 +230,15 @@ const MAX_COVERS_PER_SYNC = 20;
 /**
  * Upload a locally-captured coverDataUrl to covers/{isbn}.{ext} in the Data Repo.
  * Uses a single PUT directly (instead of GET+PUT) and treats HTTP 422 ("sha wasn't supplied")
- * as already uploaded from a previous interrupted sync so retries never make duplicate commits.
+ * as already uploaded from a previous interrupted sync — UNLESS `overwrite` is true (user
+ * manually replaced a cover from Photos/Camera), in which case we fetch the existing file's SHA
+ * and overwrite it cleanly on GitHub.
  */
 async function uploadLocalCover(
   config: GitHubSyncConfig,
   isbn: string,
   coverDataUrl: string,
+  overwrite = false,
 ): Promise<string | null> {
   const match = /^data:image\/(webp|jpeg|png);base64,(.+)$/.exec(coverDataUrl);
   if (!match) return null;
@@ -244,7 +247,7 @@ async function uploadLocalCover(
   const base64Body = match[2];
   const coverPath = `covers/${isbn}.${ext}`;
 
-  const doPut = () =>
+  const doPut = (existingSha?: string) =>
     fetch(contentEndpoint(config, coverPath), {
       method: 'PUT',
       headers: {
@@ -252,9 +255,10 @@ async function uploadLocalCover(
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        message: `chore(cover): upload ${coverPath} [skip ci]`,
+        message: `chore(cover): ${existingSha ? 'replace' : 'upload'} ${coverPath} [skip ci]`,
         content: base64Body,
         branch: config.branch,
+        ...(existingSha ? { sha: existingSha } : {}),
       }),
     });
 
@@ -265,9 +269,29 @@ async function uploadLocalCover(
     putRes = await doPut();
   }
 
-  // 201 Created / 200 OK -> uploaded; 422 -> file already exists at coverPath from an earlier sync
-  if (putRes.ok || putRes.status === 422) {
+  if (putRes.ok) {
     return coverPath;
+  }
+
+  if (putRes.status === 422) {
+    if (!overwrite) {
+      return coverPath;
+    }
+    // User explicitly replaced an existing cover — fetch current file SHA and overwrite it
+    const metaRes = await fetch(
+      `${contentEndpoint(config, coverPath)}?ref=${encodeURIComponent(config.branch)}`,
+      { headers: githubHeaders(config.token), cache: 'no-store' },
+    );
+    if (!metaRes.ok) return null;
+    const meta = (await metaRes.json()) as { sha?: string };
+    if (!meta.sha) return null;
+
+    let replaceRes = await doPut(meta.sha);
+    if (replaceRes.status === 409) {
+      await new Promise((r) => setTimeout(r, 350));
+      replaceRes = await doPut(meta.sha);
+    }
+    return replaceRes.ok ? coverPath : null;
   }
 
   return null;
@@ -398,18 +422,24 @@ async function syncWithGitHubInternal(
   // 1. Upload locally-compressed covers in bounded chunks (MAX_COVERS_PER_SYNC) so books.json is
   // never starved by a 60-book series import, and persist each book's coverPath immediately so a
   // 409 retry or interrupted mobile session never re-uploads already-committed covers.
+  // Also upload manually-replaced covers flagged with `cached.dirty === true`.
   for (const book of mergedBooks) {
     const cached = localCoverMap.get(book.isbn);
-    if (cached?.dataUrl && !book.coverPath) {
+    if (cached?.dataUrl && (!book.coverPath || cached.dirty)) {
       if (coversSynced >= MAX_COVERS_PER_SYNC) {
         hasMoreCoversToUpload = true;
         break;
       }
-      const uploadedPath = await uploadLocalCover(config, book.isbn, cached.dataUrl);
+      const uploadedPath = await uploadLocalCover(
+        config,
+        book.isbn,
+        cached.dataUrl,
+        Boolean(cached.dirty),
+      );
       if (uploadedPath) {
         book.coverPath = uploadedPath;
         book.updatedAt = new Date().toISOString();
-        await putCoverDataUrl(book.isbn, cached.dataUrl, uploadedPath);
+        await putCoverDataUrl(book.isbn, cached.dataUrl, uploadedPath, false);
         await putBook(book);
         coversSynced++;
       }

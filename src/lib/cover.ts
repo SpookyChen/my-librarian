@@ -1,16 +1,58 @@
 const MAX_WIDTH = 360;
 const QUALITY = 0.82;
 
+async function loadImageFallback(file: Blob): Promise<{ width: number; height: number; draw: (ctx: CanvasRenderingContext2D, w: number, h: number) => void; cleanup: () => void }> {
+  const objectUrl = URL.createObjectURL(file);
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      resolve({
+        width: img.naturalWidth || img.width,
+        height: img.naturalHeight || img.height,
+        draw: (ctx, w, h) => ctx.drawImage(img, 0, 0, w, h),
+        cleanup: () => URL.revokeObjectURL(objectUrl),
+      });
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      reject(new Error('Image decode failed'));
+    };
+    img.src = objectUrl;
+  });
+}
+
 /**
  * Compress a user-captured, uploaded, or fetched cover image Blob into a small WebP/JPEG data URL
  * (~15-30 KB) suitable for IndexedDB storage and uploading to covers/{isbn}.webp.
  */
 export async function compressCoverFile(file: Blob): Promise<string> {
-  const bitmap = await createImageBitmap(file);
+  let source: {
+    width: number;
+    height: number;
+    draw: (ctx: CanvasRenderingContext2D, w: number, h: number) => void;
+    cleanup: () => void;
+  };
+
+  if (typeof createImageBitmap === 'function') {
+    try {
+      const bitmap = await createImageBitmap(file);
+      source = {
+        width: bitmap.width,
+        height: bitmap.height,
+        draw: (ctx, w, h) => ctx.drawImage(bitmap, 0, 0, w, h),
+        cleanup: () => bitmap.close(),
+      };
+    } catch {
+      source = await loadImageFallback(file);
+    }
+  } else {
+    source = await loadImageFallback(file);
+  }
+
   try {
-    const scale = bitmap.width > MAX_WIDTH ? MAX_WIDTH / bitmap.width : 1;
-    const width = Math.max(1, Math.round(bitmap.width * scale));
-    const height = Math.max(1, Math.round(bitmap.height * scale));
+    const scale = source.width > MAX_WIDTH ? MAX_WIDTH / source.width : 1;
+    const width = Math.max(1, Math.round(source.width * scale));
+    const height = Math.max(1, Math.round(source.height * scale));
 
     const canvas = document.createElement('canvas');
     canvas.width = width;
@@ -19,7 +61,7 @@ export async function compressCoverFile(file: Blob): Promise<string> {
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('Canvas 2D context unavailable');
 
-    ctx.drawImage(bitmap, 0, 0, width, height);
+    source.draw(ctx, width, height);
 
     const webp = canvas.toDataURL('image/webp', QUALITY);
     if (webp.startsWith('data:image/webp')) {
@@ -27,7 +69,7 @@ export async function compressCoverFile(file: Blob): Promise<string> {
     }
     return canvas.toDataURL('image/jpeg', QUALITY);
   } finally {
-    bitmap.close();
+    source.cleanup();
   }
 }
 

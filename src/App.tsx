@@ -30,6 +30,7 @@ import {
   getBookWithCover,
   importBooksJson,
   putBook,
+  putCoverDataUrl,
 } from './lib/db';
 import { normalizeIsbn } from './lib/isbn';
 import { lookupBookByIsbn, queryWorkerProxy } from './lib/lookup';
@@ -1224,11 +1225,14 @@ export function App() {
           setFormOpen(false);
           setEditingBook(null);
         }}
-        onSave={async (book) => {
+        onSave={async (book, options) => {
           if (!book.coverDataUrl) {
             await deleteCoverDataUrl(book.isbn);
           }
           await putBook(book);
+          if (options?.coverReplaced && book.coverDataUrl) {
+            await putCoverDataUrl(book.isbn, book.coverDataUrl, book.coverPath, true);
+          }
           await reloadBooks();
           scheduleAutoSync(syncConfig, book.lookupStatus === 'pending' ? [book.isbn] : undefined);
           showToast('success', `已儲存《${book.title}》`);
